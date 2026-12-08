@@ -756,4 +756,28 @@ mod tests {
             }
         }
     }
+
+    #[gpui::test]
+    fn native_toast_dismiss_reflow_does_not_reenter_entity(cx: &mut TestAppContext) {
+        cx.update(init_components);
+        let window = cx.open_window(size(px(1360.), px(880.)), |_, cx| PlaygroundApp::new(cx));
+        cx.run_until_parked();
+
+        window
+            .update(cx, |app, window, cx| {
+                let display_id = window.display(cx).map(|d| d.id());
+                let parent = window.window_handle();
+                app.push_native_toast_stack_demo(display_id, parent, cx);
+                assert_eq!(app.native_toasts.active_count(), 3);
+                // Previously panicked because `dismiss()` invoked `on_dismiss` synchronously
+                // while `PlaygroundApp` was already mutably borrowed.
+                app.dismiss_oldest_native_toast(cx);
+                assert_eq!(app.native_toasts.active_count(), 2);
+                app.update_newest_custom_native_toast(cx);
+                app.dismiss_all_toasts(cx);
+                assert_eq!(app.native_toasts.active_count(), 0);
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
 }

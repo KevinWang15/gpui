@@ -502,7 +502,7 @@ impl NativeToastManager {
                 max_visible: 4,
                 auto_dismiss: Some(Duration::from_secs(5)),
                 margin: px(20.),
-                gap: px(10.),
+                gap: px(4.),
                 active: Vec::new(),
                 on_dismiss: None,
             })),
@@ -611,7 +611,7 @@ impl NativeToastManager {
         let toast_id = item.id;
         let toast_w = px(NATIVE_TOAST_WIDTH + 16.0);
         let extra_h = if item.action.is_some() { 26.0 } else { 0.0 };
-        let toast_h = px(NATIVE_TOAST_SLOT_HEIGHT + 16.0 + extra_h);
+        let toast_h = px(NATIVE_TOAST_SLOT_HEIGHT + 12.0 + extra_h);
         let is_busy = item.variant == ToastVariant::Busy;
 
         let mut options = NativeToastOptions::new(size(toast_w, toast_h)).display_id(display_id);
@@ -814,7 +814,7 @@ impl NativeToastManager {
             self.reflow(cx);
         }
         if let Some(cb) = on_dismiss {
-            cb(id, cx);
+            cx.defer(move |cx| cb(id, cx));
         }
     }
 
@@ -832,7 +832,7 @@ impl NativeToastManager {
                 .update(cx, |_, window, _| window.remove_window());
             self.reflow(cx);
             if let Some(cb) = on_dismiss {
-                cb(id, cx);
+                cx.defer(move |cx| cb(id, cx));
             }
         }
     }
@@ -873,7 +873,9 @@ impl Render for ToastWindowView {
         div()
             .id(("native-toast-win", toast_id as usize))
             .size_full()
-            .p(px(8.))
+            .px(px(8.))
+            .pt(px(4.))
+            .pb(px(8.))
             .bg(transparent_black())
             .child(
                 div()

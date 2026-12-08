@@ -4586,7 +4586,7 @@ impl PlaygroundApp {
         let subtitle = subtitle.into();
         let manager = self.native_toasts.clone();
         self.native_toasts.position(self.toast_position);
-        let options = NativeToastOptions::new(size(px(368.), px(88.)))
+        let options = NativeToastOptions::new(size(px(368.), px(84.)))
             .display_id(display_id)
             .auto_dismiss(None);
         let view_title = title.clone();
@@ -4885,7 +4885,9 @@ impl gpui::Render for PlaygroundCustomToastView {
         div()
             .id(("pg-custom-toast-root", toast_id as usize))
             .size_full()
-            .p(px(8.))
+            .px(px(8.))
+            .pt(px(4.))
+            .pb(px(8.))
             .bg(transparent_black())
             .child(
                 div()
