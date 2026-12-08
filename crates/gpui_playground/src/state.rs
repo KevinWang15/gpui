@@ -5,16 +5,17 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::components::*;
-use gpui::icons::{IconSize, LucideIcon};
+use gpui::icons::{Icon, IconSize, LucideIcon};
 use gpui::window_placement::{
     DockEdge, DockState, MonitorRects, ScreenRect, place_launcher_rect, resolve_dock_origin,
 };
 use gpui::{
-    AnyWindowHandle, AutostartOptions, Bounds, ClipboardItem, Context, DevicePixels, DisplayId,
-    Entity, GlobalHotKey, GlobalHotKeyManager, Hsla, SharedString, TrayEvent, TrayIconData,
-    TrayIconOptions, TrayMenuItem, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowCornerPreference, WindowDecorations, WindowHandle, WindowKind, WindowOptions, point,
-    prelude::*, px, rgb, size,
+    Animation, AnimationExt, AnyWindowHandle, AutostartOptions, Bounds, ClipboardItem, Context,
+    DevicePixels, DisplayId, Entity, FontWeight, GlobalHotKey, GlobalHotKeyManager, Hsla,
+    MouseButton, SharedString, TrayEvent, TrayIconData, TrayIconOptions, TrayMenuItem, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowCornerPreference, WindowDecorations,
+    WindowHandle, WindowKind, WindowOptions, div, ease_out_quint, point, prelude::*, px, rgb,
+    size, transparent_black,
 };
 
 use crate::accent::AccentPreset;
@@ -99,7 +100,7 @@ impl Page {
                 "layout container grid stack scroll area scrollarea overflow scrollbar card divider tabs activity badge status accordion disclosure breadcrumb pagination drag drop freeform canvas snap align resize palette studio"
             }
             Self::OverlaysData => {
-                "dialog modal native os window popup popover dropdown menu toast notification tooltip table sort badge avatar alert progress spinner skeleton empty"
+                "dialog modal native os window popup popover dropdown menu toast notification persistent reflow custom tooltip table sort badge avatar alert progress spinner skeleton empty"
             }
             Self::LucideIcons => "lucide icons svg gallery stroke search 2092",
             Self::Palette => "color palette swatch theme slate indigo emerald rose",
@@ -4567,6 +4568,131 @@ impl PlaygroundApp {
         self.log_event("Toast", "cleared all", cx);
     }
 
+    /// Pushes a persistent custom-view native OS toast demonstrating `NativeToastManager::push_view`,
+    /// animated `activity_badge`, click-to-focus, and automatic stack reflow on dismiss.
+    pub fn push_custom_native_toast(
+        &mut self,
+        title: impl Into<SharedString>,
+        subtitle: impl Into<SharedString>,
+        state: ActivityState,
+        display_id: Option<DisplayId>,
+        parent_window: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        self.toast_presentation = OverlayPresentation::NativeWindow;
+        let id = self.next_toast_id;
+        self.next_toast_id += 1;
+        let title = title.into();
+        let subtitle = subtitle.into();
+        let manager = self.native_toasts.clone();
+        self.native_toasts.position(self.toast_position);
+        let options = NativeToastOptions::new(size(px(368.), px(88.)))
+            .display_id(display_id)
+            .auto_dismiss(None);
+        let view_title = title.clone();
+        let view_subtitle = subtitle.clone();
+        match self.native_toasts.push_view(
+            id,
+            options,
+            move |_win, cx| {
+                cx.new(|_| PlaygroundCustomToastView {
+                    toast_id: id,
+                    title: view_title,
+                    subtitle: view_subtitle,
+                    state,
+                    updates: 0,
+                    manager,
+                    parent_window,
+                })
+            },
+            cx,
+        ) {
+            Ok(_) => {
+                self.log_event(
+                    "Toast (Custom Native)",
+                    format!("opened persistent #{id} \"{title}\" ({})", self.toast_position.label()),
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.log_event("Toast (Custom Native)", format!("open failed: {err}"), cx);
+            }
+        }
+    }
+
+    /// Pushes three stacked persistent native toasts so the user can test upward growth and reflow.
+    pub fn push_native_toast_stack_demo(
+        &mut self,
+        display_id: Option<DisplayId>,
+        parent_window: AnyWindowHandle,
+        cx: &mut Context<Self>,
+    ) {
+        let samples = [
+            (
+                "Build worker needs you",
+                "Needs approval · Deploy release artifacts?",
+                ActivityState::Attention,
+            ),
+            (
+                "Review agent needs you",
+                "Finished turn · 3 findings ready",
+                ActivityState::Attention,
+            ),
+            (
+                "Sync task hit an error",
+                "Error · Reconnect timed out",
+                ActivityState::Error,
+            ),
+        ];
+        for (title, subtitle, state) in samples {
+            self.push_custom_native_toast(title, subtitle, state, display_id, parent_window, cx);
+        }
+    }
+
+    /// Dismisses the oldest (anchor-most) native toast window to demonstrate automatic stack reflow.
+    pub fn dismiss_oldest_native_toast(&mut self, cx: &mut Context<Self>) {
+        if let Some(oldest) = self.native_toasts.active_ids().first().copied() {
+            self.native_toasts.dismiss(oldest, cx);
+            self.log_event(
+                "Toast (Reflow)",
+                format!("dismissed bottom #{oldest}, reflowed remaining stack"),
+                cx,
+            );
+        }
+    }
+
+    /// Updates the newest custom native toast window in place via `NativeToastManager::update_view`.
+    pub fn update_newest_custom_native_toast(&mut self, cx: &mut Context<Self>) {
+        for id in self.native_toasts.active_ids().into_iter().rev() {
+            let updated = self
+                .native_toasts
+                .update_view::<PlaygroundCustomToastView>(id, cx, |view, _, cx| {
+                    view.updates += 1;
+                    view.subtitle =
+                        format!("Updated in-place (#{} — no window recreate)", view.updates).into();
+                    view.state = if view.updates % 2 == 1 {
+                        ActivityState::Working
+                    } else {
+                        ActivityState::Attention
+                    };
+                    cx.notify();
+                });
+            if updated {
+                self.log_event(
+                    "Toast (Update In-Place)",
+                    format!("updated custom toast #{id} live"),
+                    cx,
+                );
+                return;
+            }
+        }
+        self.log_event(
+            "Toast (Update In-Place)",
+            "no custom native toast open — push one first",
+            cx,
+        );
+    }
+
     pub fn parent_check_state(&self) -> CheckState {
         let count = self.child_checks.iter().filter(|&&b| b).count();
         match count {
@@ -4715,4 +4841,159 @@ fn region_badge(code: &'static str, accent: impl Into<Hsla>) -> impl IntoElement
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(accent)
         .child(code)
+}
+
+/// Custom floating OS toast view hosted via [`NativeToastManager::push_view`].
+///
+/// Demonstrates persistent non-activating popups, live theme reactivity, animated
+/// [`activity_badge`], in-place updates via [`NativeToastManager::update_view`],
+/// click-to-focus the parent window, and automatic stack reflow on dismiss.
+struct PlaygroundCustomToastView {
+    toast_id: u64,
+    title: SharedString,
+    subtitle: SharedString,
+    state: ActivityState,
+    updates: usize,
+    manager: NativeToastManager,
+    parent_window: AnyWindowHandle,
+}
+
+impl gpui::Render for PlaygroundCustomToastView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let accent = match self.state {
+            ActivityState::Attention => theme.warning,
+            ActivityState::Error => theme.destructive,
+            ActivityState::Working | ActivityState::Pending => theme.primary,
+            ActivityState::Ready => theme.success,
+            ActivityState::Idle | ActivityState::Disconnected | ActivityState::Unknown => {
+                theme.muted_foreground
+            }
+        };
+        let badge_label: SharedString = if self.updates > 0 {
+            format!("Updated ×{}", self.updates).into()
+        } else {
+            "Persistent".into()
+        };
+        let toast_id = self.toast_id;
+        let manager_card = self.manager.clone();
+        let manager_close = self.manager.clone();
+        let parent_window = self.parent_window;
+        let hover_bg = theme.surface_hover;
+        let card_hover_border = accent.opacity(0.7);
+
+        div()
+            .id(("pg-custom-toast-root", toast_id as usize))
+            .size_full()
+            .p(px(8.))
+            .bg(transparent_black())
+            .child(
+                div()
+                    .id(("pg-custom-toast-card", toast_id as usize))
+                    .size_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(12.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(theme.radius_lg)
+                    .bg(theme.popover)
+                    .border_1()
+                    .border_color(theme.input_border)
+                    .cursor_pointer()
+                    .when(theme.elevation_shadows, |d| d.shadow_md())
+                    .hover(move |s| s.border_color(card_hover_border))
+                    .on_click(move |_, window, cx| {
+                        manager_card.detach(toast_id, cx);
+                        window.remove_window();
+                        cx.activate(true);
+                        let _ = parent_window.update(cx, |_, parent, _| {
+                            parent.activate_window();
+                        });
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(div().w(px(3.)).h(px(46.)).rounded_full().bg(accent))
+                            .child(activity_badge(self.state).size(IconSize::Lg)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(13.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.popover_foreground)
+                                            .truncate()
+                                            .child(self.title.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded_full()
+                                            .bg(accent.opacity(0.16))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(accent)
+                                            .child(badge_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(theme.muted_foreground)
+                                    .truncate()
+                                    .child(self.subtitle.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("pg-custom-toast-close", toast_id as usize))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .p(px(4.))
+                            .rounded(theme.radius_sm)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hover_bg))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                manager_close.detach(toast_id, cx);
+                                window.remove_window();
+                            })
+                            .child(
+                                Icon::new(LucideIcon::X)
+                                    .size(IconSize::Sm)
+                                    .color(theme.muted_foreground),
+                            ),
+                    ),
+            )
+            .with_animation(
+                ("pg-custom-toast-enter", toast_id as usize),
+                Animation::new(ANIM_NORMAL).with_easing(ease_out_quint()),
+                |el, delta| el.opacity(delta).mt(px((1.0 - delta) * 6.0)),
+            )
+    }
 }

@@ -140,7 +140,7 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
                 app.toast_position
             ),
             OverlayPresentation::NativeWindow => format!(
-                "// Dedicated Native OS Toast popups (WindowKind::PopUp)\nself.native_toasts\n    .position(ToastPosition::{:?})\n    .auto_dismiss({});\nself.native_toasts.push(ToastItem::new(id, \"Changes saved\").success(), display_id, cx)?;",
+                "// Dedicated Native OS Toast popups (WindowKind::PopUp)\nself.native_toasts\n    .position(ToastPosition::{:?})\n    .auto_dismiss({});\nself.native_toasts.push(ToastItem::new(id, \"Changes saved\").success(), display_id, cx)?;\n// Custom persistent view + in-place update + automatic reflow on dismiss:\nself.native_toasts.push_view(id, NativeToastOptions::new(size(px(368.), px(88.))).auto_dismiss(None), build_view, cx)?;\nself.native_toasts.update_view::<MyToastView>(id, cx, |view, _, cx| {{ /* mutate */ cx.notify(); }});\nself.native_toasts.reflow(cx);",
                 app.toast_position,
                 if app.toast_auto_dismiss {
                     "Some(Duration::from_secs(5))"
@@ -458,6 +458,8 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
                                                                         this.toast_position = pos;
                                                                         this.native_toasts
                                                                             .position(pos);
+                                                                        this.native_toasts
+                                                                            .reflow(cx);
                                                                         this.log_event(
                                                                             "Toast Corner",
                                                                             pos.label(),
@@ -607,6 +609,86 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
                                                             )),
                                                     )
                                                 }),
+                                        )
+                                        .child(
+                                            v_stack()
+                                                .spacing(px(6.))
+                                                .pt(px(4.))
+                                                .child(label("NativeToastManager: Persistent, Custom View & Reflow"))
+                                                .child(
+                                                    h_stack()
+                                                        .flex_wrap()
+                                                        .spacing(px(6.))
+                                                        .child(
+                                                            button("t-native-stack-3")
+                                                                .primary()
+                                                                .size(ComponentSize::Sm)
+                                                                .leading_icon(LucideIcon::Bell)
+                                                                .label("Stack 3 Persistent")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        let display_id = window
+                                                                            .display(cx)
+                                                                            .map(|d| d.id());
+                                                                        let parent =
+                                                                            window.window_handle();
+                                                                        this.push_native_toast_stack_demo(
+                                                                            display_id,
+                                                                            parent,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            button("t-native-custom")
+                                                                .outline()
+                                                                .size(ComponentSize::Sm)
+                                                                .leading_icon(LucideIcon::Sparkles)
+                                                                .label("Push Custom Alert")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        let display_id = window
+                                                                            .display(cx)
+                                                                            .map(|d| d.id());
+                                                                        let parent =
+                                                                            window.window_handle();
+                                                                        this.push_custom_native_toast(
+                                                                            "Custom alert needs you",
+                                                                            "Click card to focus playground · × to dismiss",
+                                                                            ActivityState::Attention,
+                                                                            display_id,
+                                                                            parent,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            button("t-native-reflow")
+                                                                .outline()
+                                                                .size(ComponentSize::Sm)
+                                                                .disabled(native_toast_count == 0)
+                                                                .label("Dismiss Bottom (Reflow)")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.dismiss_oldest_native_toast(cx);
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            button("t-native-update")
+                                                                .outline()
+                                                                .size(ComponentSize::Sm)
+                                                                .disabled(native_toast_count == 0)
+                                                                .label("Update Top In-Place")
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.update_newest_custom_native_toast(cx);
+                                                                    },
+                                                                )),
+                                                        ),
+                                                ),
                                         ),
                                 ),
                         )
