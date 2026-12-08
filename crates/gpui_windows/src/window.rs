@@ -629,6 +629,19 @@ impl WindowsWindow {
                 placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
             }
             unsafe { SetWindowPlacement(hwnd, &placement)? };
+            if this.state.always_on_top.get() {
+                unsafe {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+            }
         } else {
             // A hidden window gets its bounds now, still hidden. Deferring them
             // to the first `activate()` moved a window the app had positioned
@@ -720,18 +733,24 @@ impl PlatformWindow for WindowsWindow {
             .to_device_pixels(monitor.scale_factor());
         let rect = calculate_window_rect(bounds, &self.state.border_offset);
         let hwnd = self.0.hwnd;
+        let always_on_top = self.state.always_on_top.get();
         self.0
             .executor
             .spawn(async move {
+                let (insert_after, flags) = if always_on_top {
+                    (Some(HWND_TOPMOST), SWP_NOSIZE | SWP_NOACTIVATE)
+                } else {
+                    (None, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)
+                };
                 unsafe {
                     SetWindowPos(
                         hwnd,
-                        None,
+                        insert_after,
                         rect.left,
                         rect.top,
                         0,
                         0,
-                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        flags,
                     )
                     .context("unable to move window")
                     .log_err();

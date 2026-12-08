@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use crate::{
     Animation, AnimationExt, AnyWindowHandle, App, Bounds, ClickEvent, Context, DisplayId,
-    ElementId, FontWeight, Hsla, IntoElement, Pixels, Render, RenderOnce, SharedString,
-    StyleRefinement, Styled, Window, WindowBackgroundAppearance, WindowBounds,
+    ElementId, Entity, FontWeight, Hsla, IntoElement, Pixels, Point, Render, RenderOnce,
+    SharedString, Size, StyleRefinement, Styled, Window, WindowBackgroundAppearance, WindowBounds,
     WindowCornerPreference, WindowDecorations, WindowKind, WindowOptions, deferred, div,
     ease_out_quint, point, prelude::*, px, size, transparent_black,
 };
@@ -386,8 +386,81 @@ const NATIVE_TOAST_SLOT_HEIGHT: f32 = 82.0;
 
 struct ActiveNativeToast {
     id: u64,
-    slot: usize,
+    size: Size<Pixels>,
+    display_id: Option<DisplayId>,
     window: AnyWindowHandle,
+}
+
+/// Configuration for a custom native OS toast window hosted by [`NativeToastManager::push_view`].
+#[derive(Clone, Copy, Debug)]
+pub struct NativeToastOptions {
+    /// Logical window size (including any outer shadow bleed padding).
+    pub size: Size<Pixels>,
+    /// Target display; `None` anchors to the primary display.
+    pub display_id: Option<DisplayId>,
+    /// Optional per-toast override for automatic dismissal (`None` uses the manager default,
+    /// `Some(None)` keeps the toast persistent, `Some(Some(d))` dismisses after `d`).
+    pub auto_dismiss: Option<Option<Duration>>,
+}
+
+impl NativeToastOptions {
+    /// Creates options for a native toast window of `size` using the manager's defaults.
+    pub fn new(size: Size<Pixels>) -> Self {
+        Self {
+            size,
+            display_id: None,
+            auto_dismiss: None,
+        }
+    }
+
+    /// Anchors the toast to a specific display.
+    pub fn display_id(mut self, display_id: Option<DisplayId>) -> Self {
+        self.display_id = display_id;
+        self
+    }
+
+    /// Overrides the manager's auto-dismiss duration (`None` keeps the toast persistent).
+    pub fn auto_dismiss(mut self, duration: Option<Duration>) -> Self {
+        self.auto_dismiss = Some(duration);
+        self
+    }
+}
+
+/// Computes screen-space origins for a stack of native toast windows anchored to a display corner.
+///
+/// Bottom corners grow upwards from `visible_bounds.bottom() - margin`; top corners grow downwards
+/// from `visible_bounds.top() + margin`.
+fn compute_native_toast_origins(
+    position: ToastPosition,
+    visible_bounds: Bounds<Pixels>,
+    margin: Pixels,
+    gap: Pixels,
+    sizes: &[Size<Pixels>],
+) -> Vec<Point<Pixels>> {
+    let mut origins = Vec::with_capacity(sizes.len());
+    let mut cursor = px(0.);
+    for &toast_size in sizes {
+        let x = match position {
+            ToastPosition::BottomRight | ToastPosition::TopRight => {
+                visible_bounds.origin.x + visible_bounds.size.width - toast_size.width - margin
+            }
+            ToastPosition::BottomLeft | ToastPosition::TopLeft => visible_bounds.origin.x + margin,
+        };
+        let y = match position {
+            ToastPosition::BottomRight | ToastPosition::BottomLeft => {
+                visible_bounds.origin.y + visible_bounds.size.height
+                    - margin
+                    - toast_size.height
+                    - cursor
+            }
+            ToastPosition::TopRight | ToastPosition::TopLeft => {
+                visible_bounds.origin.y + margin + cursor
+            }
+        };
+        origins.push(point(x, y));
+        cursor += toast_size.height + gap;
+    }
+    origins
 }
 
 struct NativeToastManagerInner {
@@ -487,6 +560,47 @@ impl NativeToastManager {
         self.inner.borrow().active.len()
     }
 
+    /// Returns whether an OS toast window with `id` is currently open.
+    pub fn contains(&self, id: u64) -> bool {
+        self.inner.borrow().active.iter().any(|t| t.id == id)
+    }
+
+    /// Returns the ordered IDs of currently open OS toast windows (oldest/anchor-most first).
+    pub fn active_ids(&self) -> Vec<u64> {
+        self.inner.borrow().active.iter().map(|t| t.id).collect()
+    }
+
+    /// Updates the root view of an open native toast window in place.
+    ///
+    /// Returns `true` if a toast with `id` was found and updated.
+    pub fn update_view<V: 'static>(
+        &self,
+        id: u64,
+        cx: &mut App,
+        update: impl FnOnce(&mut V, &mut Window, &mut Context<V>),
+    ) -> bool {
+        let handle = self
+            .inner
+            .borrow()
+            .active
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.window);
+        let Some(handle) = handle else {
+            return false;
+        };
+        handle
+            .update(cx, |root, window, cx| {
+                if let Ok(entity) = root.downcast::<V>() {
+                    entity.update(cx, |view, cx| update(view, window, cx));
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false)
+    }
+
     /// Opens a dedicated native OS [`WindowKind::PopUp`] window displaying `item`.
     pub fn push(
         &self,
@@ -495,7 +609,42 @@ impl NativeToastManager {
         cx: &mut App,
     ) -> anyhow::Result<u64> {
         let toast_id = item.id;
+        let toast_w = px(NATIVE_TOAST_WIDTH + 16.0);
+        let extra_h = if item.action.is_some() { 26.0 } else { 0.0 };
+        let toast_h = px(NATIVE_TOAST_SLOT_HEIGHT + 16.0 + extra_h);
+        let is_busy = item.variant == ToastVariant::Busy;
 
+        let mut options = NativeToastOptions::new(size(toast_w, toast_h)).display_id(display_id);
+        if is_busy {
+            options = options.auto_dismiss(None);
+        }
+
+        let manager = self.clone();
+        self.push_view(
+            toast_id,
+            options,
+            move |_window, cx| {
+                cx.new(|_| ToastWindowView {
+                    item,
+                    manager,
+                })
+            },
+            cx,
+        )
+    }
+
+    /// Opens a dedicated native OS [`WindowKind::PopUp`] window hosting a custom GPUI view.
+    ///
+    /// The window floats above other desktop windows (`always_on_top: true`), does not steal
+    /// OS focus (`non_activating: true`, `focus: false`), skips the taskbar, and automatically
+    /// participates in stack reflow whenever any toast is dismissed or evicted.
+    pub fn push_view<V: Render + 'static>(
+        &self,
+        toast_id: u64,
+        options: NativeToastOptions,
+        build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
+        cx: &mut App,
+    ) -> anyhow::Result<u64> {
         // If at capacity, evict the oldest toast window before opening the new one.
         let evicted = {
             let mut inner = self.inner.borrow_mut();
@@ -507,59 +656,44 @@ impl NativeToastManager {
         };
         if let Some(old) = evicted {
             let _ = old.window.update(cx, |_, window, _| window.remove_window());
+            self.reflow(cx);
         }
 
-        let (slot, position, margin, gap, auto_dismiss) = {
+        let display = options
+            .display_id
+            .and_then(|id| cx.find_display(id))
+            .or_else(|| cx.primary_display());
+        let resolved_display_id = display.as_ref().map(|d| d.id());
+        let visible_bounds = display
+            .as_ref()
+            .map(|d| d.visible_bounds())
+            .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(800.))));
+
+        let (position, margin, gap, auto_dismiss, existing_sizes) = {
             let inner = self.inner.borrow();
-            let slot = (0..inner.max_visible)
-                .find(|&candidate| inner.active.iter().all(|t| t.slot != candidate))
-                .unwrap_or(0);
+            let sizes: Vec<Size<Pixels>> = inner
+                .active
+                .iter()
+                .filter(|t| t.display_id == resolved_display_id)
+                .map(|t| t.size)
+                .collect();
             (
-                slot,
                 inner.position,
                 inner.margin,
                 inner.gap,
-                inner.auto_dismiss,
+                options.auto_dismiss.unwrap_or(inner.auto_dismiss),
+                sizes,
             )
         };
 
-        let visible_bounds = display_id
-            .and_then(|id| cx.find_display(id))
-            .or_else(|| cx.primary_display())
-            .map(|display| display.visible_bounds())
-            .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(px(1280.), px(800.))));
+        let mut all_sizes = existing_sizes;
+        all_sizes.push(options.size);
+        let origin = compute_native_toast_origins(position, visible_bounds, margin, gap, &all_sizes)
+            .pop()
+            .unwrap_or_else(|| point(visible_bounds.origin.x + margin, visible_bounds.origin.y + margin));
 
-        let toast_w = px(NATIVE_TOAST_WIDTH + 16.0);
-        let extra_h = if item.action.is_some() { 26.0 } else { 0.0 };
-        let toast_h = px(NATIVE_TOAST_SLOT_HEIGHT + 16.0 + extra_h);
-        let step = toast_h + gap;
-        let offset = step * (slot as f32);
-        let is_busy = item.variant == ToastVariant::Busy;
-
-        let origin = match position {
-            ToastPosition::BottomRight => point(
-                visible_bounds.origin.x + visible_bounds.size.width - toast_w - margin,
-                visible_bounds.origin.y + visible_bounds.size.height - margin - toast_h - offset,
-            ),
-            ToastPosition::TopRight => point(
-                visible_bounds.origin.x + visible_bounds.size.width - toast_w - margin,
-                visible_bounds.origin.y + margin + offset,
-            ),
-            ToastPosition::BottomLeft => point(
-                visible_bounds.origin.x + margin,
-                visible_bounds.origin.y + visible_bounds.size.height - margin - toast_h - offset,
-            ),
-            ToastPosition::TopLeft => point(
-                visible_bounds.origin.x + margin,
-                visible_bounds.origin.y + margin + offset,
-            ),
-        };
-
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                origin,
-                size(toast_w, toast_h),
-            ))),
+        let window_options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, options.size))),
             titlebar: None,
             focus: false,
             show: true,
@@ -567,7 +701,7 @@ impl NativeToastManager {
             is_movable: false,
             is_resizable: false,
             is_minimizable: false,
-            display_id,
+            display_id: resolved_display_id,
             window_background: WindowBackgroundAppearance::Transparent,
             window_decorations: Some(WindowDecorations::Client),
             always_on_top: true,
@@ -578,27 +712,23 @@ impl NativeToastManager {
             ..Default::default()
         };
 
-        let manager_for_click = self.clone();
         let manager_for_close = self.clone();
-        let handle = cx.open_window(options, move |window, cx| {
+        let handle = cx.open_window(window_options, move |window, cx| {
             window.on_window_should_close(cx, move |_, cx| {
                 manager_for_close.detach_entry(toast_id, cx);
                 true
             });
-            cx.new(|_| ToastWindowView {
-                item,
-                manager: manager_for_click,
-            })
+            build(window, cx)
         })?;
 
         self.inner.borrow_mut().active.push(ActiveNativeToast {
             id: toast_id,
-            slot,
+            size: options.size,
+            display_id: resolved_display_id,
             window: handle.into(),
         });
 
-        // Busy toasts remain open until explicitly dismissed or replaced.
-        if !is_busy && let Some(delay) = auto_dismiss {
+        if let Some(delay) = auto_dismiss {
             let manager_timer = self.clone();
             cx.spawn(async move |cx| {
                 cx.background_executor().timer(delay).await;
@@ -612,8 +742,65 @@ impl NativeToastManager {
         Ok(toast_id)
     }
 
+    /// Recalculates and updates the screen position of every active OS toast window so
+    /// the stack closes any gaps left by dismissed or evicted toasts.
+    pub fn reflow(&self, cx: &mut App) {
+        let (position, margin, gap, snapshot) = {
+            let inner = self.inner.borrow();
+            let snapshot: Vec<(Option<DisplayId>, Size<Pixels>, AnyWindowHandle)> = inner
+                .active
+                .iter()
+                .map(|t| (t.display_id, t.size, t.window))
+                .collect();
+            (inner.position, inner.margin, inner.gap, snapshot)
+        };
+        if snapshot.is_empty() {
+            return;
+        }
+        let mut seen_displays: Vec<Option<DisplayId>> = Vec::new();
+        for (display_id, _, _) in &snapshot {
+            if !seen_displays.contains(display_id) {
+                seen_displays.push(*display_id);
+            }
+        }
+        for display_id in seen_displays {
+            let Some(display) = display_id
+                .and_then(|id| cx.find_display(id))
+                .or_else(|| cx.primary_display())
+            else {
+                continue;
+            };
+            let group: Vec<(Size<Pixels>, AnyWindowHandle)> = snapshot
+                .iter()
+                .filter(|(d, _, _)| *d == display_id)
+                .map(|(_, sz, handle)| (*sz, *handle))
+                .collect();
+            let sizes: Vec<Size<Pixels>> = group.iter().map(|(sz, _)| *sz).collect();
+            let origins = compute_native_toast_origins(
+                position,
+                display.visible_bounds(),
+                margin,
+                gap,
+                &sizes,
+            );
+            let display_origin = display.bounds().origin;
+            for ((_, handle), origin) in group.into_iter().zip(origins) {
+                let offset = origin - display_origin;
+                let _ = handle.update(cx, |_, window, _| {
+                    window.move_on_display(display.as_ref(), offset);
+                });
+            }
+        }
+    }
+
+    /// Removes tracking for `id` without calling `remove_window()` on it (for handlers already
+    /// closing the window directly), reflows remaining toasts, and invokes `on_dismiss`.
+    pub fn detach(&self, id: u64, cx: &mut App) {
+        self.detach_entry(id, cx);
+    }
+
     fn detach_entry(&self, id: u64, cx: &mut App) {
-        let on_dismiss = {
+        let (existed, on_dismiss) = {
             let mut inner = self.inner.borrow_mut();
             let existed = if let Some(pos) = inner.active.iter().position(|t| t.id == id) {
                 inner.active.remove(pos);
@@ -621,18 +808,18 @@ impl NativeToastManager {
             } else {
                 false
             };
-            if existed {
-                inner.on_dismiss.clone()
-            } else {
-                None
-            }
+            (existed, if existed { inner.on_dismiss.clone() } else { None })
         };
+        if existed {
+            self.reflow(cx);
+        }
         if let Some(cb) = on_dismiss {
             cb(id, cx);
         }
     }
 
-    /// Dismisses the native OS toast window matching `id` if it is still open.
+    /// Dismisses the native OS toast window matching `id` if it is still open and reflows
+    /// the remaining toasts.
     pub fn dismiss(&self, id: u64, cx: &mut App) {
         let removed = {
             let mut inner = self.inner.borrow_mut();
@@ -643,6 +830,7 @@ impl NativeToastManager {
             let _ = entry
                 .window
                 .update(cx, |_, window, _| window.remove_window());
+            self.reflow(cx);
             if let Some(cb) = on_dismiss {
                 cb(id, cx);
             }
@@ -785,5 +973,71 @@ impl Render for ToastWindowView {
                 Animation::new(ANIM_NORMAL).with_easing(ease_out_quint()),
                 |el, delta| el.opacity(delta),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_native_toast_origins_grows_upwards_from_bottom_right_and_reflows() {
+        let visible = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1040.)));
+        let margin = px(20.);
+        let gap = px(10.);
+        let sizes = vec![
+            size(px(360.), px(80.)),
+            size(px(360.), px(96.)),
+            size(px(360.), px(80.)),
+        ];
+
+        let origins = compute_native_toast_origins(
+            ToastPosition::BottomRight,
+            visible,
+            margin,
+            gap,
+            &sizes,
+        );
+        // x = 1920 - 360 - 20 = 1540
+        // y[0] = 1040 - 20 - 80 = 940
+        // y[1] = 1040 - 20 - 96 - (80 + 10) = 834
+        // y[2] = 1040 - 20 - 80 - (80 + 10 + 96 + 10) = 744
+        assert_eq!(
+            origins,
+            vec![
+                point(px(1540.), px(940.)),
+                point(px(1540.), px(834.)),
+                point(px(1540.), px(744.)),
+            ]
+        );
+
+        // Dismissing the bottom toast shifts the remaining two down cleanly.
+        let after_dismiss_bottom = compute_native_toast_origins(
+            ToastPosition::BottomRight,
+            visible,
+            margin,
+            gap,
+            &sizes[1..],
+        );
+        assert_eq!(
+            after_dismiss_bottom,
+            vec![point(px(1540.), px(924.)), point(px(1540.), px(834.))]
+        );
+    }
+
+    #[test]
+    fn compute_native_toast_origins_respects_top_left_and_non_zero_display_origin() {
+        let visible = Bounds::new(point(px(1920.), px(40.)), size(px(1280.), px(760.)));
+        let origins = compute_native_toast_origins(
+            ToastPosition::TopLeft,
+            visible,
+            px(16.),
+            px(8.),
+            &[size(px(300.), px(70.)), size(px(300.), px(90.))],
+        );
+        assert_eq!(
+            origins,
+            vec![point(px(1936.), px(56.)), point(px(1936.), px(134.))]
+        );
     }
 }

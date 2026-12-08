@@ -1047,6 +1047,7 @@ impl MacWindow {
             window_min_size,
             tabbing_identifier,
             use_display_p3,
+            always_on_top,
             ..
         }: WindowParams,
         cursor_visible: Arc<AtomicBool>,
@@ -1283,7 +1284,7 @@ impl MacWindow {
 
             match kind {
                 WindowKind::Normal | WindowKind::Floating => {
-                    if kind == WindowKind::Floating {
+                    if kind == WindowKind::Floating || always_on_top {
                         // Let the window float keep above normal windows.
                         let _: () = msg_send![native_window, setLevel: NSFloatingWindowLevel];
                         let _: () = msg_send![native_window, setAcceptsMouseMovedEvents: Bool::YES];
@@ -1365,7 +1366,11 @@ impl MacWindow {
                 let _: () =
                     msg_send![native_window, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
             } else if show {
-                let _: () = msg_send![native_window, orderFront: ptr::null_mut::<AnyObject>()];
+                if kind == WindowKind::PopUp || always_on_top {
+                    let _: () = msg_send![native_window, orderFrontRegardless];
+                } else {
+                    let _: () = msg_send![native_window, orderFront: ptr::null_mut::<AnyObject>()];
+                }
             }
 
             // Set the initial position of the window to the specified origin.
