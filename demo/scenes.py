@@ -362,6 +362,183 @@ def icons_palette():
         app.close()
 
 
+def inputs_autocomplete():
+    """Showcases AutoGrowInput, sync/async autocomplete popovers & PathInput Tab completion."""
+    app = App(page="inputs", theme="light", accent="indigo")
+    try:
+        r = Rec(app.win, "inputs-autocomplete", show_cursor=True)
+        r.scroll_instant(r.lp(760, 420), 8)
+        r.caption("AutoGrowInput — grows row-by-row up to max_rows, then scrolls")
+        r.pause(450)
+
+        # Type multi-line text into AutoGrowInput and trigger the 7-line overflow demo.
+        r.click(r.lp(415, 195), ms=260, hold_ms=120)
+        r.type("Line 1: GPUI", per_char=50)
+        r.key("Return", ms=180)
+        r.type("Line 2: grows", per_char=50)
+        r.key("Return", ms=180)
+        r.type("Line 3: scrolls", per_char=50)
+        r.pause(280)
+        r.click(r.lp(365, 290), ms=240, hold_ms=520)  # Insert 7 lines -> clamps to 5 rows + scroll
+
+        # Scroll so BOTH Autocomplete & PathInput sit cleanly on screen with room for popovers.
+        r.scroll_instant(r.lp(760, 420), 7)
+        r.caption("Sync fuzzy & debounced async autocomplete with keyboard nav")
+        r.click(r.lp(430, 148), ms=280, hold_ms=260)
+        r.type("blur", per_char=75)
+        r.pause(550)
+        r.key("Down", ms=280)
+        r.key("Return", ms=340)
+
+        r.click(r.lp(980, 148), ms=280, hold_ms=200)
+        r.type("rust", per_char=75)
+        r.burst(650, step_ms=65)  # Capture async loading spinner -> results popover
+        r.key("Return", ms=360)
+
+        # Async Remote PathInput with shell-style Tab completion (same scroll view!).
+        r.caption("PathInput — shell-style Tab completion for local FS & async remote")
+        r.click(r.lp(980, 398), ms=280, hold_ms=200)
+        r.type("~/pro", per_char=80)
+        r.burst(650, step_ms=65)
+        r.key("Tab", ms=520)
+        r.burst(550, step_ms=65)
+        r.pause(750)
+
+        r.save(width=880)
+    finally:
+        app.close()
+
+
+def controls_selection():
+    """Showcases live Button props + Rust codegen, Switch/Checkbox/Slider & searchable ComboBox."""
+    app = App(page="buttons", theme="light", accent="indigo")
+    try:
+        r = Rec(app.win, "controls-selection", show_cursor=True)
+        r.caption("Interactive prop workbenches with live copyable Rust codegen")
+        r.pause(450)
+
+        # Toggle Button variants & props while watching live Preview + Generated GPUI Rust update.
+        r.click(r.lp(945, 322), ms=260, hold_ms=340)  # Soft
+        r.click(r.lp(850, 355), ms=240, hold_ms=340)  # Destructive
+        r.click(r.lp(1238, 520), ms=260, hold_ms=300)  # Pill radius
+        r.click_and_burst(r.lp(1238, 455), move_ms=240, burst_ms=600, step_ms=55)  # Loading spinner
+
+        # Switch to Toggles, Checks & Radios.
+        r.caption("GPU-animated Switch, tri-state Checkbox & spring-synced Slider")
+        r.click(r.lp(110, 505), ms=300, hold_ms=420)
+        r.click(r.lp(362, 342), ms=260, hold_ms=300)  # Switch OFF
+        r.click(r.lp(362, 342), ms=160, hold_ms=320)  # Switch ON
+        r.click(r.lp(838, 405), ms=260, hold_ms=360)  # Check 3rd child -> parent becomes Checked
+        r.drag(r.lp(1085, 560), r.lp(910, 560), move_ms=240, drag_ms=360, step_ms=42, end_hold_ms=160)
+        r.drag(r.lp(910, 560), r.lp(1175, 560), move_ms=120, drag_ms=380, step_ms=42, end_hold_ms=350)
+
+        # Switch to Select & ComboBox.
+        r.caption("Grouped Select listbox & inline-searchable multi-tag ComboBox")
+        r.click(r.lp(110, 540), ms=300, hold_ms=400)
+        r.click(r.lp(410, 325), ms=260, hold_ms=480)  # Open grouped Select
+        r.key("Down", ms=260)
+        r.key("Return", ms=320)
+
+        r.click(r.lp(960, 425), ms=280, hold_ms=240)  # Multi-select ComboBox
+        r.type("vulkan", per_char=80)
+        r.pause(350)
+        r.key("Return", ms=420)
+        r.click(r.lp(860, 495), ms=260, hold_ms=750)  # Add "lucide" Tag
+
+        r.save(width=880)
+    finally:
+        app.close()
+
+
+def media_tour_extras():
+    """Showcases Popconfirm, Spotlight Tour, GPU-blurred ImagePreview, Carousel, QRCode & FAB."""
+    app = App(page="media", theme="light", accent="indigo")
+    try:
+        r = Rec(app.win, "media-tour-extras", show_cursor=True)
+        r.caption("Popconfirm inline guard & interactive Spotlight Tour walkthrough")
+        r.pause(450)
+
+        # Popconfirm inline confirmation popover.
+        r.click(r.lp(360, 315), ms=260, hold_ms=650)
+        r.key("Escape", ms=240)
+
+        # Launch interactive Spotlight Tour and step through targets.
+        r.click(r.lp(375, 358), ms=260, hold_ms=750)
+        r.key("Right", ms=750)
+        r.key("Escape", ms=280)
+
+        # Open GPU-blurred ImagePreview lightbox, advance slide, rotate 90°, zoom in.
+        r.caption("GPU-blurred ImagePreview lightbox — step, rotate & zoom")
+        r.click(r.lp(865, 355), ms=280, hold_ms=650)
+        r.key("Right", ms=550)
+        r.key("r", ms=550)
+        r.key("plus", ms=600)
+        r.key("Escape", ms=280)
+
+        # Advance Carousel slide deck.
+        r.caption("Interactive Carousel slide deck & live pure-Rust QRCode")
+        r.click(r.lp(1227, 772), ms=280, hold_ms=520)
+        r.click(r.lp(1227, 772), ms=160, hold_ms=520)
+
+        # Scroll down to live QRCode & Watermark + speed-dial FloatButtonGroup FAB.
+        r.scroll_instant(r.lp(760, 420), 22)
+        r.caption("Live ISO/IEC 18004 QRCode, Watermark & speed-dial FloatButtonGroup")
+        r.click(r.lp(540, 588), ms=260, hold_ms=120)
+        r.key("End", ms=80)
+        r.type("/releases", per_char=70)
+        r.pause(400)
+        r.click(r.lp(1216, 755), ms=300, hold_ms=900)  # Open speed-dial FAB
+
+        r.save(width=880)
+    finally:
+        app.close()
+
+
+def split_wizard_desktop():
+    """Showcases nested SplitPane, ContextMenu, Stepper, PinInput, Rating & GPU ActivityBadge."""
+    app = App(page="blur", theme="light", accent="indigo")
+    try:
+        r = Rec(app.win, "split-wizard-desktop", show_cursor=True)
+        r.scroll_instant(r.lp(760, 420), 34)
+        r.caption("Nested SplitPane (drag-to-resize) & right-click ContextMenu")
+        r.pause(450)
+
+        # Drag vertical and nested horizontal SplitPane dividers.
+        r.drag(r.lp(697, 680), r.lp(540, 680), move_ms=260, drag_ms=420, step_ms=42, end_hold_ms=180)
+        r.drag(r.lp(540, 680), r.lp(770, 680), move_ms=100, drag_ms=420, step_ms=42, end_hold_ms=200)
+        r.drag(r.lp(1015, 696), r.lp(1015, 640), move_ms=220, drag_ms=340, step_ms=42, end_hold_ms=220)
+
+        # Right-click ContextMenu box.
+        r.right_click(r.lp(985, 375), ms=260, hold_ms=700)
+        r.key("Escape", ms=240)
+
+        # Scroll down to Stepper wizard, NumberInput, segmented PinInput & Rating.
+        r.scroll_instant(r.lp(760, 420), 11)
+        r.caption("Stepper wizard, auto-advancing PinInput (OTP) & star Rating")
+        r.click(r.lp(1215, 465), ms=260, hold_ms=380)  # Step 2 -> 3
+        r.click(r.lp(1215, 465), ms=140, hold_ms=420)  # Step 3 -> 4
+
+        # Type 6-digit OTP into PinInput + click 5th star on Rating.
+        r.click(r.lp(825, 695), ms=260, hold_ms=140)
+        r.type("482916", per_char=85)
+        r.pause(300)
+        r.click(r.lp(925, 755), ms=240, hold_ms=450)
+
+        # Switch to Desktop & Windows scrolled cleanly to ActivityBadge, FloatingToolbar & ConfirmButton.
+        r.caption("GPU ActivityBadge (bell ring + spin), Swatches & ConfirmButton")
+        r.click(r.lp(110, 382), ms=300, hold_ms=160)
+        r.scroll_instant(r.lp(760, 420), -60)
+        r.scroll_instant(r.lp(760, 420), 22)
+        r.burst(650, step_ms=55)  # Capture GPU bell ring + spinning icons
+        r.click_and_burst(r.lp(458, 170), move_ms=260, burst_ms=700, step_ms=55)  # 24px badges
+        r.click(r.lp(348, 635), ms=260, hold_ms=320)  # ColorSwatchPopover swatch
+        r.click(r.lp(595, 655), ms=240, hold_ms=850)  # ConfirmButton arming state
+
+        r.save(width=880)
+    finally:
+        app.close()
+
+
 ALL = {
     "theme-transitions": theme_transitions,
     "liquid-glass-blur": liquid_glass_blur,
@@ -371,4 +548,8 @@ ALL = {
     "desktop-overlays": desktop_overlays,
     "pickers-trees-tables": pickers_trees_tables,
     "icons-palette": icons_palette,
+    "inputs-autocomplete": inputs_autocomplete,
+    "controls-selection": controls_selection,
+    "media-tour-extras": media_tour_extras,
+    "split-wizard-desktop": split_wizard_desktop,
 }

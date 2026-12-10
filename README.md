@@ -10,8 +10,10 @@ Upstream GPUI gives you a fast hybrid immediate/retained GPU rendering engine. *
 | **Composable Analytics & Filtering**: `CartesianPlot` (`StackedBarLayer`, `LineLayer`, baselines), drag-brush range zoom, `TimeRangePicker`, faceted `FilterBar` & `BreakdownList`<br>![Analytics and Charts](docs/demo/analytics-charts.gif) | **Pure-Rust BYOK AI & Live Editor Co-Pilot**: `AskAi` & non-blocking `Build with AI` (`rig-core` + `rig-agent` + `rmcp`), foreground `AppTool` canvas edits, GFM `Markdown` & generative widgets<br>![AI Components](docs/demo/ai-components.gif) |
 | **2D `FreeformCanvas` & `DragDropContainer`**: live-painted ghost drop previews, magnetic snap guides, 8-way resize, marquee multi-select, undo/redo & context menus<br>![Freeform Canvas and Drag-and-Drop](docs/demo/freeform-canvas-dnd.gif) | **Floating Windows & Native Desktop Primitives**: GPU-blurred `Dialog`, stacked `Toast`s, 8-way resizable `FloatingWindow` & standalone native OS popup launcher<br>![Desktop Overlays and Native Windows](docs/demo/desktop-overlays.gif) |
 | **Deep Component Catalog**: 2D HSVA `ColorPicker`, native `FileDropzone`, cascading tri-state `Tree` with search & 10,000-row `VirtualTable` (`uniform_list`)<br>![Pickers, Trees and Virtual Tables](docs/demo/pickers-trees-tables.gif) | **2,092 Bundled Lucide SVGs & 242-Token Palette**: zero-copy static icons with live search, stroke/animation controls & Rust codegen, plus 22 hues × 11 shades (`50–950`)<br>![Lucide Icons and Color Palette](docs/demo/icons-palette.gif) |
+| **Smart Inputs & Autocomplete**: row-by-row `AutoGrowInput`, sync fuzzy & debounced async completion popovers, and shell-style `Tab`-completing `PathInput`<br>![Inputs and Autocomplete](docs/demo/inputs-autocomplete.gif) | **Live Props Workbenches & Selection**: live Rust codegen (`Button`), GPU-animated `Switch`, tri-state `Checkbox`, spring-synced `Slider`, grouped `Select` & multi-tag `ComboBox`<br>![Controls and Selection](docs/demo/controls-selection.gif) |
+| **Spotlight `Tour`, Lightbox & Extras**: `Popconfirm`, interactive cutout `Tour`, GPU-blurred `ImagePreview` (rotate/zoom), `Carousel`, live `QRCode` & speed-dial `FloatButtonGroup`<br>![Tour, Lightbox, Carousel and QRCode](docs/demo/media-tour-extras.gif) | **Splits, Wizards & Desktop Status**: nested `SplitPane`, right-click `ContextMenu`, `Stepper` wizard, auto-advancing `PinInput`, GPU-animated `ActivityBadge` & two-click `ConfirmButton`<br>![SplitPane, Stepper, PinInput and ActivityBadge](docs/demo/split-wizard-desktop.gif) |
 
-All eight GIFs above are recorded directly from the real `gpui_playground` app by `demo/record.sh` (see [Demo recordings](#demo-recordings)).
+All twelve GIFs above are recorded directly from the real `gpui_playground` app by `demo/record.sh` (see [Demo recordings](#demo-recordings)).
 
 ---
 
@@ -215,7 +217,7 @@ python3 scripts/generate_lucide.py
 
 ### Demo recordings
 
-`demo/record.sh [scene ...]` builds `gpui_playground` and re-records the GIFs in `docs/demo/` (all 8 scenes by default, about 2 minutes). It runs on Linux and needs `Xvfb`, `xcompmgr`, `xdotool`, `xwininfo`, `ffmpeg`, and Python 3 with `Pillow`. Everything runs on a private virtual X11 display with Mesa Lavapipe when no GPU is present, so it never touches or is disturbed by your real desktop. Scratch frames go to `demo/out/`.
+`demo/record.sh [scene ...]` builds `gpui_playground` and re-records the GIFs in `docs/demo/` (all 12 scenes by default, about 3 minutes). It runs on Linux and needs `Xvfb`, `xcompmgr`, `xdotool`, `xwininfo`, `ffmpeg`, and Python 3 with `Pillow`. Everything runs on a private virtual X11 display with Mesa Lavapipe when no GPU is present, so it never touches or is disturbed by your real desktop. Scratch frames go to `demo/out/`.
 
 ---
 
