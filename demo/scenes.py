@@ -5,45 +5,61 @@ from record import App, Rec
 
 def theme_transitions():
     """Showcases GPU-composited fullscreen & component-scoped shader ViewTransitions + accents."""
+    import time
+    from record import run
+
     app = App(page="blur", theme="light", accent="indigo")
     try:
         r = Rec(app.win, "theme-transitions", show_cursor=True)
         # Scroll straight to Component-to-Component & Physical GPU Shader View Transitions.
         r.scroll_instant(r.lp(760, 420), 10)
+
+        # Warm up the ViewTransition WGSL pipeline & snapshot textures off-camera (Cross-Fade
+        # Light -> Dark -> Light) so the very first recorded Chromatic Warp runs with zero
+        # cold shader-compilation stall on software Vulkan (Lavapipe).
+        cf_x = app.win.x + int(1155 * app.win.w / 1300)
+        cf_y = app.win.y + int(740 * app.win.h / 840)
+        run("xdotool", "mousemove", str(cf_x), str(cf_y))
+        for _ in range(2):
+            run("xdotool", "click", "1")
+            time.sleep(0.95)
+        # Re-park pointer cleanly at neutral center before frame 0.
+        r.mouse(r.lp(660, 460))
+        time.sleep(0.25)
+
         r.caption("9 GPU shader ViewTransitions — 1-pass fullscreen compositor")
-        r.pause(650)
+        r.pause(600)
 
-        # 1. Chromatic Warp (Light -> Dark)
+        # 1. Chromatic Warp (Light -> Dark, 740ms)
         r.caption("Chromatic Warp — hyper-zoom spin with RGB aberration")
-        r.click_and_burst(r.lp(390, 625), move_ms=320, burst_ms=760, step_ms=42)
+        r.click_and_burst(r.lp(390, 625), move_ms=300, burst_ms=1100, step_ms=35)
         r.pause(450)
 
-        # 2. Page Curl (Dark -> Light)
+        # 2. Page Curl (Dark -> Light, 680ms)
         r.caption("Page Curl — 3D cylindrical curl with specular ridge")
-        r.click_and_burst(r.lp(405, 740), move_ms=280, burst_ms=820, step_ms=42)
+        r.click_and_burst(r.lp(405, 740), move_ms=280, burst_ms=1000, step_ms=35)
         r.pause(450)
 
-        # 3. Shockwave (Light -> Dark)
+        # 3. Shockwave (Light -> Dark, 620ms)
         r.caption("Shockwave — refractive optical ripple & caustic crest")
-        r.click_and_burst(r.lp(1155, 625), move_ms=340, burst_ms=820, step_ms=42)
+        r.click_and_burst(r.lp(1155, 625), move_ms=320, burst_ms=950, step_ms=35)
         r.pause(450)
 
-        # 4. Liquid Dissolve (Dark -> Light)
+        # 4. Liquid Dissolve (Dark -> Light, 660ms)
         r.caption("Liquid Dissolve — 3D glossy metaball droplets")
-        r.click_and_burst(r.lp(645, 740), move_ms=300, burst_ms=820, step_ms=42)
+        r.click_and_burst(r.lp(645, 740), move_ms=300, burst_ms=1000, step_ms=35)
         r.pause(450)
 
-        # 5. Radial Reveal (Light -> Dark)
+        # 5. Radial Reveal (Light -> Dark, 420ms)
         r.caption("Radial Reveal — expands from exact pointer click origin")
-        r.click_and_burst(r.lp(905, 740), move_ms=280, burst_ms=650, step_ms=42)
+        r.click_and_burst(r.lp(905, 740), move_ms=280, burst_ms=750, step_ms=35)
         r.pause(400)
 
         # 6. Component-scoped TransitionView + live navbar brand accents
         r.caption("Component-scoped TransitionView & live brand accents")
-        r.click_and_burst(r.lp(1185, 100), move_ms=340, burst_ms=680, step_ms=42)
-        r.click(r.lp(700, 27), ms=300, hold_ms=420)  # Emerald accent
-        r.click(r.lp(750, 27), ms=220, hold_ms=520)  # Rose accent
-        r.pause(450)
+        r.click_and_burst(r.lp(1185, 100), move_ms=320, burst_ms=900, step_ms=35)
+        r.click(r.lp(700, 27), ms=280, hold_ms=480)  # Emerald accent
+        r.click(r.lp(750, 27), ms=220, hold_ms=650)  # Rose accent
 
         r.save(width=880)
     finally:
