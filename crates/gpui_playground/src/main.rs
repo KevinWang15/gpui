@@ -654,12 +654,82 @@ impl Render for PlaygroundApp {
     }
 }
 
+struct LaunchOptions {
+    page: Option<Page>,
+    theme: Option<ThemeMode>,
+    accent: Option<AccentPreset>,
+    window_size: (f32, f32),
+}
+
+impl LaunchOptions {
+    fn parse() -> Self {
+        let mut opts = Self {
+            page: None,
+            theme: None,
+            accent: None,
+            window_size: (1360.0, 880.0),
+        };
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            let (flag, inline_val) = match arg.split_once('=') {
+                Some((k, v)) => (k, Some(v.to_owned())),
+                None => (arg.as_str(), None),
+            };
+            let mut next_val = || inline_val.clone().or_else(|| args.next());
+            match flag {
+                "--page" => {
+                    if let Some(v) = next_val() {
+                        opts.page = Page::from_slug(&v);
+                    }
+                }
+                "--theme" => {
+                    if let Some(v) = next_val() {
+                        opts.theme = match v.trim().to_ascii_lowercase().as_str() {
+                            "dark" => Some(ThemeMode::Dark),
+                            "light" => Some(ThemeMode::Light),
+                            _ => None,
+                        };
+                    }
+                }
+                "--accent" => {
+                    if let Some(v) = next_val() {
+                        opts.accent = AccentPreset::from_name(&v);
+                    }
+                }
+                "--size" => {
+                    if let Some(v) = next_val()
+                        && let Some((w, h)) = v.split_once('x').or_else(|| v.split_once('X'))
+                        && let (Ok(w), Ok(h)) = (w.trim().parse::<f32>(), h.trim().parse::<f32>())
+                        && w >= 640.0
+                        && h >= 480.0
+                    {
+                        opts.window_size = (w, h);
+                    }
+                }
+                _ => {}
+            }
+        }
+        opts
+    }
+}
+
 fn main() {
+    let launch = LaunchOptions::parse();
     application()
         .with_assets(LucideAssetSource::new())
-        .run(|cx: &mut App| {
+        .run(move |cx: &mut App| {
             load_bundled_fonts(cx);
             init_components(cx);
+
+            if launch.theme.is_some() || launch.accent.is_some() {
+                let mode = launch.theme.unwrap_or(ThemeMode::Light);
+                let accent = launch.accent.unwrap_or_default();
+                let pref = match mode {
+                    ThemeMode::Light => ThemePreference::Light,
+                    ThemeMode::Dark => ThemePreference::Dark,
+                };
+                Theme::set_global(accent.build_theme(mode).with_preference(pref), cx);
+            }
 
             cx.bind_keys([
                 KeyBinding::new("cmd-q", Quit, None),
@@ -669,15 +739,28 @@ fn main() {
             ]);
             cx.on_action(|_: &Quit, cx| cx.quit());
 
-            let bounds = Bounds::centered(None, size(px(1360.), px(880.)), cx);
+            let bounds = Bounds::centered(
+                None,
+                size(px(launch.window_size.0), px(launch.window_size.1)),
+                cx,
+            );
             cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     inactive_frame_interval: Some(std::time::Duration::from_micros(16_667)),
                     ..Default::default()
                 },
-                |window, cx| {
-                    let app = cx.new(PlaygroundApp::new);
+                move |window, cx| {
+                    let app = cx.new(|cx| {
+                        let mut app = PlaygroundApp::new(cx);
+                        if let Some(page) = launch.page {
+                            app.page = page;
+                        }
+                        if let Some(accent) = launch.accent {
+                            app.accent = accent;
+                        }
+                        app
+                    });
                     let app_weak = app.downgrade();
                     let app_weak_close = app.downgrade();
                     window.on_window_should_close(cx, move |_, cx| {

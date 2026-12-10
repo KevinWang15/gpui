@@ -39,6 +39,19 @@ impl AccentPreset {
         }
     }
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "indigo" => Some(Self::Indigo),
+            "blue" => Some(Self::Blue),
+            "emerald" => Some(Self::Emerald),
+            "violet" => Some(Self::Violet),
+            "rose" => Some(Self::Rose),
+            "amber" => Some(Self::Amber),
+            "slate" => Some(Self::Slate),
+            _ => None,
+        }
+    }
+
     pub const fn swatch(self) -> Rgba {
         match self {
             Self::Indigo => palette::INDIGO_600,

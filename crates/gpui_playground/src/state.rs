@@ -64,6 +64,30 @@ impl Page {
         }
     }
 
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug.trim().to_ascii_lowercase().as_str() {
+            "overview" | "home" => Some(Self::Overview),
+            "ai" | "ai-components" | "ai_components" => Some(Self::AiComponents),
+            "desktop" | "native" | "native-desktop" | "windows" => Some(Self::NativeDesktop),
+            "blur" | "interactive" | "interactive-blur" | "liquid-glass" => {
+                Some(Self::InteractiveBlur)
+            }
+            "trees" | "data-trees" | "tables" => Some(Self::DataTrees),
+            "pickers" | "forms" | "pickers-forms" => Some(Self::PickersForms),
+            "media" | "extras" | "media-extras" => Some(Self::MediaExtras),
+            "analytics" | "charts" => Some(Self::Analytics),
+            "buttons" => Some(Self::Buttons),
+            "inputs" | "textbox" => Some(Self::Inputs),
+            "controls" => Some(Self::Controls),
+            "selection" | "select" | "combobox" => Some(Self::Selection),
+            "layout" | "canvas" | "freeform" | "layout-navigation" => Some(Self::LayoutNavigation),
+            "overlays" | "overlays-data" | "dialogs" => Some(Self::OverlaysData),
+            "icons" | "lucide" | "lucide-icons" => Some(Self::LucideIcons),
+            "palette" | "colors" => Some(Self::Palette),
+            _ => None,
+        }
+    }
+
     pub const fn keywords(self) -> &'static str {
         match self {
             Self::Overview => "overview home welcome playground dashboard",
