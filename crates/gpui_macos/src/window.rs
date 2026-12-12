@@ -416,7 +416,7 @@ unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyCl
 
         decl.add_method(
             sel!(canBecomeMainWindow),
-            yes as extern "C" fn(_, Sel) -> Bool,
+            can_become_main_window as extern "C" fn(_, Sel) -> Bool,
         );
         decl.add_method(
             sel!(canBecomeKeyWindow),
@@ -709,6 +709,8 @@ struct MacWindowState {
     accesskit_adapter: Option<accesskit_macos::SubclassingAdapter>,
     // The parent window if this window is a sheet (Dialog kind)
     sheet_parent: Option<*mut AnyObject>,
+    // Suppress OS window chrome, shadow, and non-zero alpha backdrop (borderless overlays / toasts).
+    hide_window_border: bool,
 }
 
 impl MacWindowState {
@@ -1048,6 +1050,9 @@ impl MacWindow {
             tabbing_identifier,
             use_display_p3,
             always_on_top,
+            non_activating,
+            click_through,
+            hide_window_border,
             ..
         }: WindowParams,
         cursor_visible: Arc<AtomicBool>,
@@ -1057,7 +1062,8 @@ impl MacWindow {
         marker: MainThreadMarker,
     ) -> Result<Self> {
         autoreleasepool(|_| unsafe {
-            let renderer = renderer::new_renderer(renderer_context, false, use_display_p3)?;
+            let renderer =
+                renderer::new_renderer(renderer_context, hide_window_border, use_display_p3)?;
             let allows_automatic_window_tabbing = tabbing_identifier.is_some();
             if allows_automatic_window_tabbing {
                 let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: Bool::YES];
@@ -1065,6 +1071,7 @@ impl MacWindow {
                 let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: Bool::NO];
             }
 
+            let borderless_chrome = titlebar.is_none() && hide_window_border;
             let mut style_mask;
             if let Some(titlebar) = titlebar.as_ref() {
                 style_mask = NSWindowStyleMask::Closable | NSWindowStyleMask::Titled;
@@ -1080,13 +1087,22 @@ impl MacWindow {
                 if titlebar.appears_transparent {
                     style_mask |= NSWindowStyleMask::FullSizeContentView;
                 }
+            } else if borderless_chrome {
+                // Use a true borderless mask so AppKit does not wrap transparent overlays
+                // (such as native toasts) in an NSThemeFrame rounded bezel / hairline rim.
+                style_mask = NSWindowStyleMask::Borderless;
             } else {
                 style_mask = NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView;
             }
 
             let native_window: *mut AnyObject = match kind {
                 WindowKind::Normal => {
-                    msg_send![WINDOW_CLASS, alloc]
+                    if non_activating {
+                        style_mask |= NSWindowStyleMask::NonactivatingPanel;
+                        msg_send![PANEL_CLASS, alloc]
+                    } else {
+                        msg_send![WINDOW_CLASS, alloc]
+                    }
                 }
                 // `AnchoredPopup` is rejected in `MacPlatform::open_window`, grouped here only
                 // for exhaustiveness.
@@ -1095,6 +1111,9 @@ impl MacWindow {
                     msg_send![PANEL_CLASS, alloc]
                 }
                 WindowKind::Floating | WindowKind::Dialog => {
+                    if non_activating {
+                        style_mask |= NSWindowStyleMask::NonactivatingPanel;
+                    }
                     msg_send![PANEL_CLASS, alloc]
                 }
             };
@@ -1216,6 +1235,7 @@ impl MacWindow {
                 closed: Arc::new(AtomicBool::new(false)),
                 accesskit_adapter: None,
                 sheet_parent: None,
+                hide_window_border,
             }));
             let mut window = Self(state, marker, metal_frames);
 
@@ -1249,10 +1269,34 @@ impl MacWindow {
                 }];
             }
 
-            if titlebar.is_none_or(|titlebar| titlebar.appears_transparent) {
+            if !borderless_chrome && titlebar.is_none_or(|titlebar| titlebar.appears_transparent) {
                 let _: () = msg_send![native_window, setTitlebarAppearsTransparent: Bool::YES];
                 let _: () =
                     msg_send![native_window, setTitleVisibility: NSWindowTitleVisibility::Hidden];
+            }
+
+            if hide_window_border {
+                let _: () = msg_send![native_window, setOpaque: Bool::NO];
+                let clear_color = NSColor::clearColor();
+                let _: () = msg_send![native_window, setBackgroundColor: &*clear_color];
+                let _: () = msg_send![native_window, setHasShadow: Bool::NO];
+                let _: () = msg_send![content_view, setWantsLayer: Bool::YES];
+                let content_layer: *mut AnyObject = msg_send![content_view, layer];
+                if !content_layer.is_null() {
+                    let _: () = msg_send![content_layer, setBackgroundColor: None::<&CGColor>];
+                    let _: () = msg_send![content_layer, setOpaque: Bool::NO];
+                }
+                let _: () = msg_send![native_window, invalidateShadow];
+            }
+
+            if click_through {
+                let _: () = msg_send![native_window, setIgnoresMouseEvents: Bool::YES];
+            }
+
+            // `NSPanel` defaults `hidesOnDeactivate` to `YES`, which would hide always-on-top
+            // floating toasts and overlays whenever the app is not frontmost.
+            if always_on_top {
+                let _: () = msg_send![native_window, setHidesOnDeactivate: Bool::NO];
             }
 
             let _: () = msg_send![native_view, setAutoresizingMask: NSAutoresizingMaskOptions::ViewWidthSizable
@@ -1307,9 +1351,14 @@ impl MacWindow {
                     add_mouse_tracking_area(tracking_view);
 
                     let _: () = msg_send![native_window, setLevel: NSPopUpWindowLevel];
+                    let animation_behavior = if borderless_chrome {
+                        NSWindowAnimationBehavior::None
+                    } else {
+                        NSWindowAnimationBehavior::UtilityWindow
+                    };
                     let _: () = msg_send![
                         native_window,
-                        setAnimationBehavior: NSWindowAnimationBehavior::UtilityWindow
+                        setAnimationBehavior: animation_behavior
                     ];
                     let _: () = msg_send![native_window, setCollectionBehavior: NSWindowCollectionBehavior::CanJoinAllSpaces
                             | NSWindowCollectionBehavior::FullScreenAuxiliary];
@@ -1972,17 +2021,35 @@ impl PlatformWindow for MacWindow {
         this.background_appearance = background_appearance;
 
         let opaque = background_appearance == WindowBackgroundAppearance::Opaque;
+        let hide_window_border = this.hide_window_border;
         this.renderer.update_transparency(!opaque);
 
         unsafe {
             let _: () = msg_send![this.native_window, setOpaque: opaque.to_objc()];
             let background_color = if opaque {
                 NSColor::colorWithSRGBRed_green_blue_alpha(0f64, 0f64, 0f64, 1f64)
+            } else if hide_window_border {
+                // True alpha=0 for borderless transparent overlays so WindowServer does not
+                // render an outer rim, tint, or drop shadow around transparent padding.
+                NSColor::clearColor()
             } else {
                 // Not using `+[NSColor clearColor]` to avoid broken shadow.
                 NSColor::colorWithSRGBRed_green_blue_alpha(0f64, 0f64, 0f64, 0.0001)
             };
             let _: () = msg_send![this.native_window, setBackgroundColor: &*background_color];
+            if hide_window_border {
+                let _: () = msg_send![this.native_window, setHasShadow: Bool::NO];
+                let content_view: *mut AnyObject = msg_send![this.native_window, contentView];
+                if !content_view.is_null() {
+                    let _: () = msg_send![content_view, setWantsLayer: Bool::YES];
+                    let content_layer: *mut AnyObject = msg_send![content_view, layer];
+                    if !content_layer.is_null() {
+                        let _: () = msg_send![content_layer, setBackgroundColor: None::<&CGColor>];
+                        let _: () = msg_send![content_layer, setOpaque: opaque.to_objc()];
+                    }
+                }
+                let _: () = msg_send![this.native_window, invalidateShadow];
+            }
 
             if background_appearance != WindowBackgroundAppearance::Blurred {
                 if let Some(blur_view) = this.blurred_view {
@@ -2112,6 +2179,46 @@ impl PlatformWindow for MacWindow {
 
     fn is_simple_fullscreen(&self) -> bool {
         self.0.lock().simple_fullscreen_state.is_some()
+    }
+
+    fn set_always_on_top(&self, always_on_top: bool) {
+        let window = self.0.lock().native_window;
+        unsafe {
+            let current_level: NSInteger = msg_send![window, level];
+            let next_level = if always_on_top {
+                current_level.max(NSFloatingWindowLevel)
+            } else {
+                NSNormalWindowLevel
+            };
+            let _: () = msg_send![window, setLevel: next_level];
+            let is_panel: Bool = msg_send![window, isKindOfClass: class!(NSPanel)];
+            if is_panel == Bool::YES {
+                let _: () = msg_send![window, setHidesOnDeactivate: (!always_on_top).to_objc()];
+            }
+        }
+    }
+
+    fn set_click_through(&self, click_through: bool) {
+        let window = self.0.lock().native_window;
+        unsafe {
+            let _: () = msg_send![window, setIgnoresMouseEvents: click_through.to_objc()];
+        }
+    }
+
+    fn set_non_activating(&self, non_activating: bool) {
+        let window = self.0.lock().native_window;
+        unsafe {
+            let is_panel: Bool = msg_send![window, isKindOfClass: class!(NSPanel)];
+            if is_panel == Bool::YES {
+                let mut style_mask: NSWindowStyleMask = msg_send![window, styleMask];
+                if non_activating {
+                    style_mask |= NSWindowStyleMask::NonactivatingPanel;
+                } else {
+                    style_mask.remove(NSWindowStyleMask::NonactivatingPanel);
+                }
+                let _: () = msg_send![window, setStyleMask: style_mask];
+            }
+        }
     }
 
     fn is_fullscreen(&self) -> bool {
@@ -2662,6 +2769,13 @@ unsafe fn drop_window_state(object: &AnyObject) {
 
 extern "C" fn yes(_: &AnyObject, _: Sel) -> Bool {
     Bool::YES
+}
+
+extern "C" fn can_become_main_window(this: &AnyObject, _: Sel) -> Bool {
+    unsafe {
+        let style_mask: NSWindowStyleMask = msg_send![this, styleMask];
+        (!style_mask.contains(NSWindowStyleMask::NonactivatingPanel)).to_objc()
+    }
 }
 
 extern "C" fn dealloc_window(this: &AnyObject, _: Sel) {

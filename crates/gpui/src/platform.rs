@@ -3139,22 +3139,22 @@ pub struct WindowParams {
     #[cfg(target_os = "macos")]
     pub use_display_p3: bool,
 
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     pub always_on_top: bool,
 
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub skip_taskbar: bool,
 
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     pub non_activating: bool,
 
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     pub click_through: bool,
 
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub window_corner_preference: WindowCornerPreference,
 
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     pub hide_window_border: bool,
 }
 
