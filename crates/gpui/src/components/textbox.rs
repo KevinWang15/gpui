@@ -7,12 +7,12 @@ use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
-    AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId,
+    AnyElement, App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, Element, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     GlobalElementId, InspectorElementId, IntoElement, KeyBinding, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Render, RenderOnce,
-    ScrollEvent, ShapedLine, SharedString, Style, StyleRefinement, Styled, TextAlign,
-    TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, point, prelude::*, px,
+    ScrollEvent, SharedString, Style, StyleRefinement, Styled, TextAlign, TextRun, TextStyle,
+    UTF16Selection, UnderlineStyle, Window, WrappedLine, div, fill, point, prelude::*, px,
     relative, size,
 };
 
@@ -170,9 +170,176 @@ struct UndoEntry {
     selection_reversed: bool,
 }
 
-struct LineLayout {
+struct ShapedParagraph {
     byte_range: Range<usize>,
-    shaped: ShapedLine,
+    wrapped: WrappedLine,
+    first_visual_row: usize,
+    visual_row_count: usize,
+}
+
+#[derive(Clone, Debug)]
+struct VisualRow {
+    paragraph_ix: usize,
+    byte_range: Range<usize>,
+    local_range: Range<usize>,
+    start_x: Pixels,
+    end_x: Pixels,
+    ends_at_soft_wrap: bool,
+}
+
+fn line_ranges_of(content: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    for (idx, ch) in content.char_indices() {
+        if ch == '\n' {
+            ranges.push(start..idx);
+            start = idx + 1;
+        }
+    }
+    ranges.push(start..content.len());
+    ranges
+}
+
+/// Leaves 2px at the right edge of the text viewport so a 1.5px caret at a wrap boundary stays visible.
+fn wrap_width_for_viewport(width: Pixels) -> Pixels {
+    (width - px(2.)).max(px(1.))
+}
+
+fn visual_row_index_in(rows: &[VisualRow], offset: usize, affinity_upstream: bool) -> usize {
+    if rows.is_empty() {
+        return 0;
+    }
+    for (ix, vr) in rows.iter().enumerate() {
+        if offset < vr.byte_range.start {
+            return ix.saturating_sub(1);
+        }
+        if offset < vr.byte_range.end {
+            return ix;
+        }
+        if offset == vr.byte_range.end && (!vr.ends_at_soft_wrap || affinity_upstream) {
+            return ix;
+        }
+    }
+    rows.len().saturating_sub(1)
+}
+
+fn shape_paragraphs(
+    content: &str,
+    ranges: &[Range<usize>],
+    marked_range: Option<&Range<usize>>,
+    style: &TextStyle,
+    font_size: Pixels,
+    wrap_width: Option<Pixels>,
+    window: &Window,
+) -> (Vec<ShapedParagraph>, Vec<VisualRow>) {
+    let mut paragraphs = Vec::with_capacity(ranges.len());
+    let mut visual_rows = Vec::with_capacity(ranges.len());
+
+    for range in ranges {
+        let slice = &content[range.clone()];
+        let text = SharedString::from(slice.to_owned());
+        let base_run = TextRun {
+            len: text.len(),
+            font: style.font(),
+            color: style.color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let runs = if let Some(marked) = marked_range {
+            let overlap_start = marked.start.max(range.start);
+            let overlap_end = marked.end.min(range.end);
+            if overlap_start < overlap_end {
+                let s = overlap_start - range.start;
+                let e = overlap_end - range.start;
+                vec![
+                    TextRun {
+                        len: s,
+                        ..base_run.clone()
+                    },
+                    TextRun {
+                        len: e - s,
+                        underline: Some(UnderlineStyle {
+                            color: Some(style.color),
+                            thickness: px(1.),
+                            wavy: false,
+                        }),
+                        ..base_run.clone()
+                    },
+                    TextRun {
+                        len: text.len().saturating_sub(e),
+                        ..base_run
+                    },
+                ]
+                .into_iter()
+                .filter(|r| r.len > 0)
+                .collect()
+            } else if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![base_run]
+            }
+        } else if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![base_run]
+        };
+
+        let wrapped = window
+            .text_system()
+            .shape_text(text, font_size, &runs, wrap_width, None)
+            .ok()
+            .and_then(|mut lines| lines.drain(..).next())
+            .unwrap_or_default();
+
+        let paragraph_ix = paragraphs.len();
+        let first_visual_row = visual_rows.len();
+        let unwrapped = &wrapped.unwrapped_layout;
+        let line_len = range.end - range.start;
+        let mut local_start = 0usize;
+        let mut start_x = px(0.);
+
+        for boundary in wrapped.wrap_boundaries() {
+            let Some(glyph) = unwrapped
+                .runs
+                .get(boundary.run_ix)
+                .and_then(|r| r.glyphs.get(boundary.glyph_ix))
+            else {
+                continue;
+            };
+            let local_end = glyph.index.min(line_len).max(local_start);
+            let end_x = glyph.position.x.max(start_x);
+            visual_rows.push(VisualRow {
+                paragraph_ix,
+                byte_range: (range.start + local_start)..(range.start + local_end),
+                local_range: local_start..local_end,
+                start_x,
+                end_x,
+                ends_at_soft_wrap: true,
+            });
+            local_start = local_end;
+            start_x = end_x;
+        }
+
+        visual_rows.push(VisualRow {
+            paragraph_ix,
+            byte_range: (range.start + local_start)..range.end,
+            local_range: local_start..line_len,
+            start_x,
+            end_x: unwrapped.width.max(start_x),
+            ends_at_soft_wrap: false,
+        });
+
+        let visual_row_count = visual_rows.len() - first_visual_row;
+        paragraphs.push(ShapedParagraph {
+            byte_range: range.clone(),
+            wrapped,
+            first_visual_row,
+            visual_row_count,
+        });
+    }
+
+    (paragraphs, visual_rows)
 }
 
 /// Alias for [`TextBoxState`].
@@ -185,16 +352,21 @@ pub struct TextBoxState {
     placeholder: SharedString,
     selected_range: Range<usize>,
     selection_reversed: bool,
+    cursor_affinity_upstream: bool,
     marked_range: Option<Range<usize>>,
     preferred_x: Option<Pixels>,
-    last_lines: Vec<LineLayout>,
+    last_paragraphs: Vec<ShapedParagraph>,
+    last_visual_rows: Vec<VisualRow>,
+    content_generation: u64,
+    last_layout_generation: u64,
     last_bounds: Option<Bounds<Pixels>>,
     last_line_height: Pixels,
     scroll_x: Pixels,
     scroll_y: Pixels,
-    /// Last `(cursor_offset, content.len())` for which scroll auto-followed the caret,
-    /// allowing manual mouse-wheel and scrollbar dragging without snapping back.
-    last_cursor_scroll_sync: Option<(usize, usize)>,
+    /// Last `(cursor_offset, content_generation, cursor_affinity_upstream)` for which scroll
+    /// auto-followed the caret, allowing manual mouse-wheel and scrollbar dragging without
+    /// snapping back.
+    last_cursor_scroll_sync: Option<(usize, u64, bool)>,
     /// The scroll position and its largest value, for the window's scroll
     /// routing (`custom_scroll`), which asks between frames.
     scroll_extent: std::rc::Rc<std::cell::Cell<(Pixels, Pixels)>>,
@@ -202,6 +374,7 @@ pub struct TextBoxState {
     is_selecting: bool,
     rows: usize,
     max_rows: Option<usize>,
+    soft_wrap: bool,
     submit_on_enter: bool,
     size: ComponentSize,
     disabled: bool,
@@ -243,9 +416,13 @@ impl TextBoxState {
             placeholder: SharedString::new_static(""),
             selected_range: 0..0,
             selection_reversed: false,
+            cursor_affinity_upstream: false,
             marked_range: None,
             preferred_x: None,
-            last_lines: Vec::new(),
+            last_paragraphs: Vec::new(),
+            last_visual_rows: Vec::new(),
+            content_generation: 1,
+            last_layout_generation: 0,
             last_bounds: None,
             last_line_height: line_height,
             scroll_x: px(0.),
@@ -258,6 +435,7 @@ impl TextBoxState {
             is_selecting: false,
             rows: 4,
             max_rows: None,
+            soft_wrap: true,
             submit_on_enter: false,
             size: ComponentSize::Md,
             disabled: false,
@@ -300,11 +478,17 @@ impl TextBoxState {
         self.scroll_extent.get()
     }
 
+    #[cfg(test)]
+    pub(crate) fn scroll_x_value(&self) -> Pixels {
+        self.scroll_x
+    }
+
     /// Sets initial text content.
     pub fn default_value(mut self, value: impl Into<String>) -> Self {
         self.content = value.into();
         let len = self.content.len();
         self.selected_range = len..len;
+        self.content_generation = self.content_generation.wrapping_add(1);
         self
     }
 
@@ -341,6 +525,17 @@ impl TextBoxState {
     /// Pass `None` to keep a fixed height equal to `rows`.
     pub fn max_rows(mut self, max_rows: Option<usize>) -> Self {
         self.max_rows = max_rows.map(|m| m.max(self.rows));
+        self
+    }
+
+    /// Enables or disables soft word-wrapping at the input's width (default `true`).
+    ///
+    /// When enabled, long lines wrap visually onto multiple rows instead of scrolling
+    /// horizontally, and auto-grow inputs expand height by visual wrapped rows up to
+    /// `max_rows`. Pass `false` for horizontal-scrolling unwrapped text (e.g. code).
+    pub fn soft_wrap(mut self, enabled: bool) -> Self {
+        self.soft_wrap = enabled;
+        self.content_generation = self.content_generation.wrapping_add(1);
         self
     }
 
@@ -398,20 +593,41 @@ impl TextBoxState {
         self.selected_range.clone()
     }
 
-    /// Returns the number of lines in the current text.
+    /// Returns the number of hard (`\n`-delimited) lines in the current text.
     pub fn line_count(&self) -> usize {
         self.content.split('\n').count()
     }
 
+    fn has_fresh_layout(&self) -> bool {
+        !self.last_visual_rows.is_empty() && self.last_layout_generation == self.content_generation
+    }
+
+    /// Returns the number of visual display rows after soft-wrapping at the current width.
+    ///
+    /// When soft-wrapping is disabled (or before the first layout pass), this equals
+    /// [`Self::line_count`].
+    pub fn visual_line_count(&self) -> usize {
+        if self.soft_wrap && self.has_fresh_layout() {
+            self.last_visual_rows.len()
+        } else {
+            self.line_count()
+        }
+    }
+
     /// Returns the number of visible rows currently rendered.
     ///
-    /// Equal to `rows` in fixed-height mode, or `line_count().clamp(min_rows, max_rows)`
+    /// Equal to `rows` in fixed-height mode, or `visual_line_count().clamp(min_rows, max_rows)`
     /// in auto-grow mode.
     pub fn effective_rows(&self) -> usize {
         match self.max_rows {
-            Some(max) => self.line_count().clamp(self.rows, max.max(self.rows)),
+            Some(max) => self.visual_line_count().clamp(self.rows, max.max(self.rows)),
             None => self.rows,
         }
+    }
+
+    /// Returns whether soft word-wrapping is enabled.
+    pub fn is_soft_wrap(&self) -> bool {
+        self.soft_wrap
     }
 
     /// Returns the configured minimum (or fixed) visible row count.
@@ -440,9 +656,11 @@ impl TextBoxState {
             next = next.chars().take(max).collect();
         }
         self.content = next;
+        self.content_generation = self.content_generation.wrapping_add(1);
         let len = self.content.len();
         self.selected_range = len..len;
         self.selection_reversed = false;
+        self.cursor_affinity_upstream = false;
         self.marked_range = None;
         self.preferred_x = None;
         self.scroll_x = px(0.);
@@ -482,6 +700,7 @@ impl TextBoxState {
                 let cursor = self.cursor_offset();
                 self.selected_range = cursor..cursor;
                 self.selection_reversed = false;
+                self.cursor_affinity_upstream = false;
                 self.preferred_x = None;
             }
         }
@@ -498,6 +717,24 @@ impl TextBoxState {
     pub fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) {
         self.read_only = read_only;
         cx.notify();
+    }
+
+    fn set_soft_wrap_in<S: TextBoxBacking>(&mut self, enabled: bool, cx: &mut Context<S>) {
+        if self.soft_wrap != enabled {
+            self.soft_wrap = enabled;
+            self.content_generation = self.content_generation.wrapping_add(1);
+            self.cursor_affinity_upstream = false;
+            self.preferred_x = None;
+            if enabled {
+                self.scroll_x = px(0.);
+            }
+            cx.notify();
+        }
+    }
+
+    /// Updates soft word-wrapping dynamically.
+    pub fn set_soft_wrap(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.set_soft_wrap_in(enabled, cx);
     }
 
     fn can_edit(&self) -> bool {
@@ -525,16 +762,7 @@ impl TextBoxState {
     }
 
     fn line_ranges(&self) -> Vec<Range<usize>> {
-        let mut ranges = Vec::new();
-        let mut start = 0;
-        for (idx, ch) in self.content.char_indices() {
-            if ch == '\n' {
-                ranges.push(start..idx);
-                start = idx + 1;
-            }
-        }
-        ranges.push(start..self.content.len());
-        ranges
+        line_ranges_of(&self.content)
     }
 
     fn line_index_for_offset(&self, offset: usize) -> usize {
@@ -544,16 +772,53 @@ impl TextBoxState {
             .count()
     }
 
-    fn move_to<S: TextBoxBacking>(
+    fn visual_x_for_offset(&self, vr_ix: usize, offset: usize) -> Pixels {
+        let Some(vr) = self.last_visual_rows.get(vr_ix) else {
+            return px(0.);
+        };
+        let Some(para) = self.last_paragraphs.get(vr.paragraph_ix) else {
+            return px(0.);
+        };
+        let local = offset
+            .clamp(vr.byte_range.start, vr.byte_range.end)
+            .saturating_sub(para.byte_range.start);
+        (para.wrapped.unwrapped_layout.x_for_index(local) - vr.start_x).max(px(0.))
+    }
+
+    fn offset_in_visual_row_for_x(&self, vr_ix: usize, local_x: Pixels) -> (usize, bool) {
+        let Some(vr) = self.last_visual_rows.get(vr_ix) else {
+            return (0, false);
+        };
+        let Some(para) = self.last_paragraphs.get(vr.paragraph_ix) else {
+            return (vr.byte_range.start, false);
+        };
+        let target_x = vr.start_x + local_x.max(px(0.));
+        if target_x >= vr.end_x {
+            return (vr.byte_range.end, vr.ends_at_soft_wrap);
+        }
+        let local_idx = para
+            .wrapped
+            .unwrapped_layout
+            .closest_index_for_x(target_x)
+            .clamp(vr.local_range.start, vr.local_range.end);
+        let offset = (para.byte_range.start + local_idx).min(vr.byte_range.end);
+        let upstream =
+            vr.ends_at_soft_wrap && offset == vr.byte_range.end && offset > vr.byte_range.start;
+        (offset, upstream)
+    }
+
+    fn move_to_with_affinity<S: TextBoxBacking>(
         &mut self,
         offset: usize,
         reset_x: bool,
+        affinity_upstream: bool,
         window: &Window,
         cx: &mut Context<S>,
     ) {
         let offset = clamp_char_boundary(&self.content, offset);
         self.selected_range = offset..offset;
         self.selection_reversed = false;
+        self.cursor_affinity_upstream = affinity_upstream;
         if reset_x {
             self.preferred_x = None;
         }
@@ -562,10 +827,21 @@ impl TextBoxState {
         cx.notify();
     }
 
-    fn select_to<S: TextBoxBacking>(
+    fn move_to<S: TextBoxBacking>(
         &mut self,
         offset: usize,
         reset_x: bool,
+        window: &Window,
+        cx: &mut Context<S>,
+    ) {
+        self.move_to_with_affinity(offset, reset_x, false, window, cx);
+    }
+
+    fn select_to_with_affinity<S: TextBoxBacking>(
+        &mut self,
+        offset: usize,
+        reset_x: bool,
+        affinity_upstream: bool,
         window: &Window,
         cx: &mut Context<S>,
     ) {
@@ -581,12 +857,23 @@ impl TextBoxState {
         } else if self.selected_range.is_empty() {
             self.selection_reversed = false;
         }
+        self.cursor_affinity_upstream = affinity_upstream;
         if reset_x {
             self.preferred_x = None;
         }
         self.blink.reset(cx);
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
+    }
+
+    fn select_to<S: TextBoxBacking>(
+        &mut self,
+        offset: usize,
+        reset_x: bool,
+        window: &Window,
+        cx: &mut Context<S>,
+    ) {
+        self.select_to_with_affinity(offset, reset_x, false, window, cx);
     }
 
     fn previous_boundary(&self, offset: usize) -> usize {
@@ -641,60 +928,79 @@ impl TextBoxState {
         self.content.len()
     }
 
-    fn vertical_target_from(&mut self, from: usize, delta: isize) -> usize {
+    fn vertical_target_from(&mut self, from: usize, delta: isize) -> (usize, bool) {
+        // Use shaped visual rows when fresh layout is available so Up/Down step cleanly across
+        // soft-wrapped rows as well as hard linebreaks.
+        if self.has_fresh_layout() {
+            let current_vr = visual_row_index_in(
+                &self.last_visual_rows,
+                from,
+                self.cursor_affinity_upstream,
+            );
+            let target_vr = (current_vr as isize + delta)
+                .clamp(0, self.last_visual_rows.len().saturating_sub(1) as isize)
+                as usize;
+            if target_vr == current_vr {
+                self.preferred_x = None;
+                return if delta < 0 {
+                    (0, false)
+                } else {
+                    (self.content.len(), false)
+                };
+            }
+            let x = self
+                .preferred_x
+                .unwrap_or_else(|| self.visual_x_for_offset(current_vr, from));
+            self.preferred_x = Some(x);
+            return self.offset_in_visual_row_for_x(target_vr, x);
+        }
+
         let ranges = self.line_ranges();
         let current_line = self.line_index_for_offset(from);
         let target_line = (current_line as isize + delta)
             .clamp(0, ranges.len().saturating_sub(1) as isize) as usize;
         if target_line == current_line {
             self.preferred_x = None;
-            return if delta < 0 { 0 } else { self.content.len() };
-        }
-
-        // Use shaped pixel X when available, otherwise preserve character column.
-        if let (Some(curr_layout), Some(next_layout)) = (
-            self.last_lines.get(current_line),
-            self.last_lines.get(target_line),
-        ) {
-            let local = from.saturating_sub(curr_layout.byte_range.start);
-            let x = self
-                .preferred_x
-                .unwrap_or_else(|| curr_layout.shaped.x_for_index(local));
-            self.preferred_x = Some(x);
-            let next_local = next_layout.shaped.closest_index_for_x(x);
-            return (next_layout.byte_range.start + next_local).min(next_layout.byte_range.end);
+            return if delta < 0 {
+                (0, false)
+            } else {
+                (self.content.len(), false)
+            };
         }
 
         let col = self.content[ranges[current_line].start..from]
             .chars()
             .count();
         let target_range = &ranges[target_line];
-        self.content[target_range.clone()]
+        let offset = self.content[target_range.clone()]
             .char_indices()
             .nth(col)
             .map(|(i, _)| target_range.start + i)
-            .unwrap_or(target_range.end)
+            .unwrap_or(target_range.end);
+        (offset, false)
     }
 
-    fn vertical_target(&mut self, delta: isize) -> usize {
+    fn vertical_target(&mut self, delta: isize) -> (usize, bool) {
         let cursor = self.cursor_offset();
         self.vertical_target_from(cursor, delta)
     }
 
-    fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
+    fn index_for_mouse_position_with_affinity(&self, position: Point<Pixels>) -> (usize, bool) {
         let Some(bounds) = self.last_bounds else {
-            return 0;
+            return (0, false);
         };
-        if self.last_lines.is_empty() {
-            return 0;
+        if self.last_visual_rows.is_empty() {
+            return (0, false);
         }
         let rel_y = (position.y - bounds.top() + self.scroll_y).max(px(0.));
-        let line_idx = ((rel_y.0 / self.last_line_height.0.max(1.0)).floor() as usize)
-            .min(self.last_lines.len().saturating_sub(1));
-        let layout = &self.last_lines[line_idx];
+        let vr_ix = ((rel_y.0 / self.last_line_height.0.max(1.0)).floor() as usize)
+            .min(self.last_visual_rows.len().saturating_sub(1));
         let local_x = (position.x - bounds.left() + self.scroll_x).max(px(0.));
-        let local_idx = layout.shaped.closest_index_for_x(local_x);
-        (layout.byte_range.start + local_idx).min(layout.byte_range.end)
+        self.offset_in_visual_row_for_x(vr_ix, local_x)
+    }
+
+    fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
+        self.index_for_mouse_position_with_affinity(position).0
     }
 
     fn offset_from_utf16(&self, offset: usize) -> usize {
@@ -752,10 +1058,11 @@ impl TextBoxState {
             self.cursor_offset()
         } else {
             self.preferred_x = None;
+            self.cursor_affinity_upstream = false;
             self.selected_range.start
         };
-        let target = self.vertical_target_from(from, -1);
-        self.move_to(target, false, window, cx);
+        let (target, upstream) = self.vertical_target_from(from, -1);
+        self.move_to_with_affinity(target, false, upstream, window, cx);
     }
 
     fn down<S: TextBoxBacking>(&mut self, window: &mut Window, cx: &mut Context<S>) {
@@ -763,10 +1070,11 @@ impl TextBoxState {
             self.cursor_offset()
         } else {
             self.preferred_x = None;
+            self.cursor_affinity_upstream = false;
             self.selected_range.end
         };
-        let target = self.vertical_target_from(from, 1);
-        self.move_to(target, false, window, cx);
+        let (target, upstream) = self.vertical_target_from(from, 1);
+        self.move_to_with_affinity(target, false, upstream, window, cx);
     }
 
     fn word_left<S: TextBoxBacking>(&mut self, window: &mut Window, cx: &mut Context<S>) {
@@ -788,13 +1096,13 @@ impl TextBoxState {
     }
 
     fn select_up<S: TextBoxBacking>(&mut self, window: &mut Window, cx: &mut Context<S>) {
-        let target = self.vertical_target(-1);
-        self.select_to(target, false, window, cx);
+        let (target, upstream) = self.vertical_target(-1);
+        self.select_to_with_affinity(target, false, upstream, window, cx);
     }
 
     fn select_down<S: TextBoxBacking>(&mut self, window: &mut Window, cx: &mut Context<S>) {
-        let target = self.vertical_target(1);
-        self.select_to(target, false, window, cx);
+        let (target, upstream) = self.vertical_target(1);
+        self.select_to_with_affinity(target, false, upstream, window, cx);
     }
 
     fn select_word_left<S: TextBoxBacking>(&mut self, window: &mut Window, cx: &mut Context<S>) {
@@ -807,16 +1115,30 @@ impl TextBoxState {
         self.select_to(target, true, window, cx);
     }
 
+    fn current_line_bounds(&self) -> (usize, usize, bool) {
+        let cursor = self.cursor_offset();
+        if self.soft_wrap && self.has_fresh_layout() {
+            let vr_ix = visual_row_index_in(
+                &self.last_visual_rows,
+                cursor,
+                self.cursor_affinity_upstream,
+            );
+            let vr = &self.last_visual_rows[vr_ix];
+            return (vr.byte_range.start, vr.byte_range.end, vr.ends_at_soft_wrap);
+        }
+        let line_idx = self.line_index_for_offset(cursor);
+        let range = &self.line_ranges()[line_idx];
+        (range.start, range.end, false)
+    }
+
     fn select_line_start<S: TextBoxBacking>(&mut self, window: &mut Window, cx: &mut Context<S>) {
-        let line_idx = self.line_index_for_offset(self.cursor_offset());
-        let start = self.line_ranges()[line_idx].start;
-        self.select_to(start, true, window, cx);
+        let (start, _, _) = self.current_line_bounds();
+        self.select_to_with_affinity(start, true, false, window, cx);
     }
 
     fn select_line_end<S: TextBoxBacking>(&mut self, window: &mut Window, cx: &mut Context<S>) {
-        let line_idx = self.line_index_for_offset(self.cursor_offset());
-        let end = self.line_ranges()[line_idx].end;
-        self.select_to(end, true, window, cx);
+        let (_, end, ends_at_soft_wrap) = self.current_line_bounds();
+        self.select_to_with_affinity(end, true, ends_at_soft_wrap, window, cx);
     }
 
     fn select_doc_start<S: TextBoxBacking>(&mut self, window: &mut Window, cx: &mut Context<S>) {
@@ -833,15 +1155,13 @@ impl TextBoxState {
     }
 
     fn line_start<S: TextBoxBacking>(&mut self, window: &mut Window, cx: &mut Context<S>) {
-        let line_idx = self.line_index_for_offset(self.cursor_offset());
-        let start = self.line_ranges()[line_idx].start;
-        self.move_to(start, true, window, cx);
+        let (start, _, _) = self.current_line_bounds();
+        self.move_to_with_affinity(start, true, false, window, cx);
     }
 
     fn line_end<S: TextBoxBacking>(&mut self, window: &mut Window, cx: &mut Context<S>) {
-        let line_idx = self.line_index_for_offset(self.cursor_offset());
-        let end = self.line_ranges()[line_idx].end;
-        self.move_to(end, true, window, cx);
+        let (_, end, ends_at_soft_wrap) = self.current_line_bounds();
+        self.move_to_with_affinity(end, true, ends_at_soft_wrap, window, cx);
     }
 
     fn doc_start<S: TextBoxBacking>(&mut self, window: &mut Window, cx: &mut Context<S>) {
@@ -974,8 +1294,10 @@ impl TextBoxState {
                 selection_reversed: self.selection_reversed,
             });
             self.content = entry.content;
+            self.content_generation = self.content_generation.wrapping_add(1);
             self.selected_range = entry.selected_range;
             self.selection_reversed = entry.selection_reversed;
+            self.cursor_affinity_upstream = false;
             self.marked_range = None;
             self.blink.reset(cx);
             window.notify_text_input_changed(&self.focus_handle);
@@ -997,8 +1319,10 @@ impl TextBoxState {
                 selection_reversed: self.selection_reversed,
             });
             self.content = entry.content;
+            self.content_generation = self.content_generation.wrapping_add(1);
             self.selected_range = entry.selected_range;
             self.selection_reversed = entry.selection_reversed;
+            self.cursor_affinity_upstream = false;
             self.marked_range = None;
             self.blink.reset(cx);
             window.notify_text_input_changed(&self.focus_handle);
@@ -1021,19 +1345,20 @@ impl TextBoxState {
         window.focus(&self.focus_handle, cx);
         window.request_virtual_keyboard();
         self.is_selecting = true;
-        let idx = self.index_for_mouse_position(event.position);
+        let (idx, upstream) = self.index_for_mouse_position_with_affinity(event.position);
         if event.click_count == 3 {
             let line_idx = self.line_index_for_offset(idx);
             let range = self.line_ranges()[line_idx].clone();
             self.selected_range = range;
             self.selection_reversed = false;
+            self.cursor_affinity_upstream = false;
             self.blink.reset(cx);
             window.notify_text_selection_changed(&self.focus_handle);
             cx.notify();
         } else if event.modifiers.shift {
-            self.select_to(idx, true, window, cx);
+            self.select_to_with_affinity(idx, true, upstream, window, cx);
         } else {
-            self.move_to(idx, true, window, cx);
+            self.move_to_with_affinity(idx, true, upstream, window, cx);
         }
     }
 
@@ -1048,7 +1373,8 @@ impl TextBoxState {
         cx: &mut Context<S>,
     ) {
         if self.is_selecting {
-            self.select_to(self.index_for_mouse_position(event.position), true, window, cx);
+            let (idx, upstream) = self.index_for_mouse_position_with_affinity(event.position);
+            self.select_to_with_affinity(idx, true, upstream, window, cx);
         }
     }
 
@@ -1059,7 +1385,7 @@ impl TextBoxState {
         cx: &mut Context<S>,
     ) {
         let delta = event.delta.pixel_delta(self.last_line_height);
-        let content_height = self.last_line_height * self.line_count() as f32;
+        let content_height = self.last_line_height * self.visual_line_count() as f32;
         let view_height = self.last_line_height * self.effective_rows() as f32;
         let max_scroll = (content_height - view_height).max(px(0.));
         let old_scroll_y = self.scroll_y;
@@ -1103,6 +1429,7 @@ impl TextBoxState {
     ) {
         self.selected_range = self.range_from_utf16(&range_utf16);
         self.selection_reversed = false;
+        self.cursor_affinity_upstream = false;
         self.preferred_x = None;
         self.blink.reset(cx);
         window.notify_text_selection_changed(&self.focus_handle);
@@ -1120,7 +1447,9 @@ impl TextBoxState {
     }
 
     fn unmark_text_in<S: TextBoxBacking>(&mut self, window: &mut Window, cx: &mut Context<S>) {
-        self.marked_range = None;
+        if self.marked_range.take().is_some() {
+            self.content_generation = self.content_generation.wrapping_add(1);
+        }
         self.blink.reset(cx);
         window.notify_text_input_changed(&self.focus_handle);
         cx.notify();
@@ -1156,9 +1485,11 @@ impl TextBoxState {
 
         self.push_undo();
         self.content.replace_range(range.clone(), insert_text);
+        self.content_generation = self.content_generation.wrapping_add(1);
         let new_cursor = range.start + insert_text.len();
         self.selected_range = new_cursor..new_cursor;
         self.selection_reversed = false;
+        self.cursor_affinity_upstream = false;
         self.marked_range = None;
         self.preferred_x = None;
         self.blink.reset(cx);
@@ -1187,6 +1518,7 @@ impl TextBoxState {
             .unwrap_or_else(|| self.selected_range.clone());
 
         self.content.replace_range(range.clone(), new_text);
+        self.content_generation = self.content_generation.wrapping_add(1);
         if !new_text.is_empty() {
             self.marked_range = Some(range.start..range.start + new_text.len());
         } else {
@@ -1203,6 +1535,7 @@ impl TextBoxState {
             })
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
         self.selection_reversed = false;
+        self.cursor_affinity_upstream = false;
         self.preferred_x = None;
         self.blink.reset(cx);
         window.notify_text_input_changed(&self.focus_handle);
@@ -1218,21 +1551,58 @@ impl TextBoxState {
         bounds: Bounds<Pixels>,
     ) -> Option<Bounds<Pixels>> {
         let range = self.range_from_utf16(&range_utf16);
-        let line_idx = self.line_index_for_offset(range.start);
-        let layout = self.last_lines.get(line_idx)?;
-        let start_local = range.start.saturating_sub(layout.byte_range.start);
-        let end_local = range
-            .end
-            .min(layout.byte_range.end)
-            .saturating_sub(layout.byte_range.start);
-        let top = bounds.top() + self.last_line_height * line_idx as f32 - self.scroll_y;
+        let vr_ix = visual_row_index_in(
+            &self.last_visual_rows,
+            range.start,
+            self.cursor_affinity_upstream,
+        );
+        let vr = self.last_visual_rows.get(vr_ix)?;
+        let start_x = self.visual_x_for_offset(vr_ix, range.start);
+        let end_x = self.visual_x_for_offset(vr_ix, range.end.min(vr.byte_range.end));
+        let top = bounds.top() + self.last_line_height * vr_ix as f32 - self.scroll_y;
         Some(Bounds::from_corners(
-            point(bounds.left() + layout.shaped.x_for_index(start_local), top),
+            point(bounds.left() + start_x - self.scroll_x, top),
             point(
-                bounds.left() + layout.shaped.x_for_index(end_local),
+                bounds.left() + end_x - self.scroll_x,
                 top + self.last_line_height,
             ),
         ))
+    }
+
+    fn selection_bounds_for_range_in(
+        &mut self,
+        range_utf16: Range<usize>,
+        bounds: Bounds<Pixels>,
+    ) -> Vec<Bounds<Pixels>> {
+        let range = self.range_from_utf16(&range_utf16);
+        if range.is_empty() || self.last_visual_rows.is_empty() {
+            return self
+                .bounds_for_range_in(range_utf16, bounds)
+                .into_iter()
+                .collect();
+        }
+        let mut rects = Vec::new();
+        for (vr_ix, vr) in self.last_visual_rows.iter().enumerate() {
+            let sel_start = range.start.max(vr.byte_range.start);
+            let sel_end = range.end.min(vr.byte_range.end);
+            let includes_newline = !vr.ends_at_soft_wrap
+                && range.start <= vr.byte_range.end
+                && range.end > vr.byte_range.end;
+            if sel_start < sel_end || includes_newline {
+                let x1 = bounds.left() + self.visual_x_for_offset(vr_ix, sel_start) - self.scroll_x;
+                let mut x2 =
+                    bounds.left() + self.visual_x_for_offset(vr_ix, sel_end) - self.scroll_x;
+                if includes_newline {
+                    x2 += px(6.);
+                }
+                let top = bounds.top() + self.last_line_height * vr_ix as f32 - self.scroll_y;
+                rects.push(Bounds::from_corners(
+                    point(x1, top),
+                    point(x2, top + self.last_line_height),
+                ));
+            }
+        }
+        rects
     }
 
     fn character_index_for_point_in(&mut self, point: Point<Pixels>) -> Option<usize> {
@@ -1334,9 +1704,7 @@ impl EntityInputHandler for TextBoxState {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Vec<Bounds<Pixels>> {
-        self.bounds_for_range_in(range_utf16, bounds)
-            .into_iter()
-            .collect()
+        self.selection_bounds_for_range_in(range_utf16, bounds)
     }
 
     fn character_index_for_point(
@@ -1354,15 +1722,17 @@ struct MultiLineTextElement<S: TextBoxBacking> {
 }
 
 struct MultiLinePrepaint {
-    lines: Vec<LineLayout>,
-    placeholder_line: Option<ShapedLine>,
+    paragraphs: Vec<ShapedParagraph>,
+    visual_rows: Vec<VisualRow>,
+    content_generation: u64,
+    placeholder_lines: Vec<WrappedLine>,
     selections: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
     line_height: Pixels,
     scroll_x: Pixels,
     scroll_y: Pixels,
     max_scroll_y: Pixels,
-    cursor_scroll_sync: (usize, usize),
+    cursor_scroll_sync: (usize, u64, bool),
     container_hitbox: crate::Hitbox,
     scrollbar_prepaint: Option<Box<crate::OverlayScrollbarPrepaint>>,
 }
@@ -1386,11 +1756,64 @@ impl<S: TextBoxBacking> Element for MultiLineTextElement<S> {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let rows = self.state.read(cx).textbox().effective_rows();
+        let (soft_wrap, min_rows, max_rows, content, marked_range) = {
+            let tb = self.state.read(cx).textbox();
+            (
+                tb.soft_wrap,
+                tb.rows,
+                tb.max_rows,
+                tb.content.clone(),
+                tb.marked_range.clone(),
+            )
+        };
+        let line_height = window.line_height();
+
+        let Some(max_rows) = max_rows.filter(|_| soft_wrap) else {
+            let rows = match max_rows {
+                Some(max) => content
+                    .split('\n')
+                    .count()
+                    .clamp(min_rows, max.max(min_rows)),
+                None => min_rows,
+            };
+            let mut style = Style::default();
+            style.size.width = relative(1.).into();
+            style.size.height = (line_height * rows as f32).into();
+            return (window.request_layout(style, [], cx), ());
+        };
+
+        let text_style = window.text_style();
+        let font_size = text_style.font_size.to_pixels(window.rem_size());
         let mut style = Style::default();
         style.size.width = relative(1.).into();
-        style.size.height = (window.line_height() * rows as f32).into();
-        (window.request_layout(style, [], cx), ())
+        let max_rows = max_rows.max(min_rows);
+        let layout_id = window.request_measured_layout(
+            style,
+            move |known_dimensions, available_space, window, _cx| {
+                let wrap_width = known_dimensions.width.or(match available_space.width {
+                    crate::AvailableSpace::Definite(w) => Some(w),
+                    _ => None,
+                });
+                let measured_width = wrap_width.unwrap_or(px(0.));
+                if content.is_empty() {
+                    return size(measured_width, line_height * min_rows as f32);
+                }
+                let ranges = line_ranges_of(&content);
+                let effective_wrap = wrap_width.map(wrap_width_for_viewport);
+                let (_, visual_rows) = shape_paragraphs(
+                    &content,
+                    &ranges,
+                    marked_range.as_ref(),
+                    &text_style,
+                    font_size,
+                    effective_wrap,
+                    window,
+                );
+                let visible_rows = visual_rows.len().clamp(min_rows, max_rows);
+                size(measured_width, line_height * visible_rows as f32)
+            },
+        );
+        (layout_id, ())
     }
 
     fn prepaint(
@@ -1408,74 +1831,28 @@ impl<S: TextBoxBacking> Element for MultiLineTextElement<S> {
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
         let is_empty = state.content.is_empty();
+        let soft_wrap = state.soft_wrap;
+        let content_generation = state.content_generation;
         let ranges = state.line_ranges();
         let selected_range = state.selected_range.clone();
         let cursor_offset = state.cursor_offset();
+        let cursor_affinity_upstream = state.cursor_affinity_upstream;
         let marked_range = state.marked_range.clone();
-        let mut scroll_x = state.scroll_x;
+        let mut scroll_x = if soft_wrap { px(0.) } else { state.scroll_x };
         let mut scroll_y = state.scroll_y;
+        let wrap_width = soft_wrap.then(|| wrap_width_for_viewport(bounds.size.width));
 
-        let mut lines = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            let slice = &state.content[range.clone()];
-            let text = SharedString::from(slice.to_owned());
-            let base_run = TextRun {
-                len: text.len(),
-                font: style.font(),
-                color: style.color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let runs = if let Some(ref marked) = marked_range {
-                let overlap_start = marked.start.max(range.start);
-                let overlap_end = marked.end.min(range.end);
-                if overlap_start < overlap_end {
-                    let s = overlap_start - range.start;
-                    let e = overlap_end - range.start;
-                    vec![
-                        TextRun {
-                            len: s,
-                            ..base_run.clone()
-                        },
-                        TextRun {
-                            len: e - s,
-                            underline: Some(UnderlineStyle {
-                                color: Some(style.color),
-                                thickness: px(1.),
-                                wavy: false,
-                            }),
-                            ..base_run.clone()
-                        },
-                        TextRun {
-                            len: text.len().saturating_sub(e),
-                            ..base_run
-                        },
-                    ]
-                    .into_iter()
-                    .filter(|r| r.len > 0)
-                    .collect()
-                } else if text.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![base_run]
-                }
-            } else if text.is_empty() {
-                Vec::new()
-            } else {
-                vec![base_run]
-            };
+        let (paragraphs, visual_rows) = shape_paragraphs(
+            &state.content,
+            &ranges,
+            marked_range.as_ref(),
+            &style,
+            font_size,
+            wrap_width,
+            window,
+        );
 
-            let shaped = window
-                .text_system()
-                .shape_line(text, font_size, &runs, None);
-            lines.push(LineLayout {
-                byte_range: range,
-                shaped,
-            });
-        }
-
-        let placeholder_line = if is_empty && !state.placeholder.is_empty() {
+        let placeholder_lines = if is_empty && !state.placeholder.is_empty() {
             let run = TextRun {
                 len: state.placeholder.len(),
                 font: style.font(),
@@ -1484,21 +1861,21 @@ impl<S: TextBoxBacking> Element for MultiLineTextElement<S> {
                 underline: None,
                 strikethrough: None,
             };
-            Some(window.text_system().shape_line(
-                state.placeholder.clone(),
-                font_size,
-                &[run],
-                None,
-            ))
+            window
+                .text_system()
+                .shape_text(state.placeholder.clone(), font_size, &[run], wrap_width, None)
+                .map(|lines| lines.into_vec())
+                .unwrap_or_default()
         } else {
-            None
+            Vec::new()
         };
 
-        let cursor_line = state.line_index_for_offset(cursor_offset);
-        let cursor_top_abs = line_height * cursor_line as f32;
-        let content_height = line_height * lines.len() as f32;
+        let cursor_vr_ix =
+            visual_row_index_in(&visual_rows, cursor_offset, cursor_affinity_upstream);
+        let cursor_top_abs = line_height * cursor_vr_ix as f32;
+        let content_height = line_height * visual_rows.len() as f32;
         let max_scroll_y = (content_height - bounds.size.height).max(px(0.));
-        let cursor_scroll_sync = (cursor_offset, state.content.len());
+        let cursor_scroll_sync = (cursor_offset, content_generation, cursor_affinity_upstream);
         let follow_cursor = state.last_cursor_scroll_sync != Some(cursor_scroll_sync);
         if follow_cursor {
             if cursor_top_abs - scroll_y + line_height > bounds.size.height {
@@ -1510,31 +1887,46 @@ impl<S: TextBoxBacking> Element for MultiLineTextElement<S> {
         scroll_y = scroll_y.clamp(px(0.), max_scroll_y);
 
         let visible_width = bounds.size.width.max(px(1.));
-        let max_line_width = lines
-            .iter()
-            .map(|l| l.shaped.width)
-            .fold(px(0.), |a, b| a.max(b));
-        if let Some(layout) = lines.get(cursor_line) {
-            let local = cursor_offset.saturating_sub(layout.byte_range.start);
-            let cursor_x = layout.shaped.x_for_index(local);
-            let pad = px(6.);
-            if cursor_x - scroll_x > visible_width - pad {
-                scroll_x = (cursor_x - visible_width + pad).max(px(0.));
-            } else if cursor_x < scroll_x {
-                scroll_x = cursor_x.max(px(0.));
+        if !soft_wrap {
+            let max_line_width = paragraphs
+                .iter()
+                .map(|p| p.wrapped.unwrapped_layout.width)
+                .fold(px(0.), |a, b| a.max(b));
+            if let Some(vr) = visual_rows.get(cursor_vr_ix)
+                && let Some(para) = paragraphs.get(vr.paragraph_ix)
+            {
+                let local = cursor_offset
+                    .clamp(vr.byte_range.start, vr.byte_range.end)
+                    .saturating_sub(para.byte_range.start);
+                let cursor_x = para.wrapped.unwrapped_layout.x_for_index(local);
+                let pad = px(6.);
+                if cursor_x - scroll_x > visible_width - pad {
+                    scroll_x = (cursor_x - visible_width + pad).max(px(0.));
+                } else if cursor_x < scroll_x {
+                    scroll_x = cursor_x.max(px(0.));
+                }
             }
-        }
-        if max_line_width <= visible_width {
-            scroll_x = px(0.);
+            if max_line_width <= visible_width {
+                scroll_x = px(0.);
+            }
         }
 
         let mut selections = Vec::new();
         let mut cursor = None;
 
         if selected_range.is_empty() {
-            if let Some(layout) = lines.get(cursor_line) {
-                let local = cursor_offset.saturating_sub(layout.byte_range.start);
-                let x = bounds.left() + layout.shaped.x_for_index(local) - scroll_x;
+            if let Some(vr) = visual_rows.get(cursor_vr_ix)
+                && let Some(para) = paragraphs.get(vr.paragraph_ix)
+            {
+                let local = cursor_offset
+                    .clamp(vr.byte_range.start, vr.byte_range.end)
+                    .saturating_sub(para.byte_range.start);
+                let rel_x = (para.wrapped.unwrapped_layout.x_for_index(local) - vr.start_x)
+                    .max(px(0.));
+                let mut x = bounds.left() + rel_x - scroll_x;
+                if soft_wrap {
+                    x = x.min((bounds.right() - px(1.5)).max(bounds.left()));
+                }
                 let y = bounds.top() + cursor_top_abs - scroll_y;
                 if y + line_height >= bounds.top() && y <= bounds.bottom() {
                     cursor = Some(fill(
@@ -1544,27 +1936,33 @@ impl<S: TextBoxBacking> Element for MultiLineTextElement<S> {
                 }
             }
         } else {
-            for (idx, layout) in lines.iter().enumerate() {
-                let line_start = layout.byte_range.start;
-                let line_end = layout.byte_range.end;
-                let includes_newline =
-                    selected_range.start <= line_end && selected_range.end > line_end;
-                let sel_start = selected_range.start.max(line_start);
-                let sel_end = selected_range.end.min(line_end);
+            for (vr_ix, vr) in visual_rows.iter().enumerate() {
+                let row_start = vr.byte_range.start;
+                let row_end = vr.byte_range.end;
+                let includes_newline = !vr.ends_at_soft_wrap
+                    && selected_range.start <= row_end
+                    && selected_range.end > row_end;
+                let sel_start = selected_range.start.max(row_start);
+                let sel_end = selected_range.end.min(row_end);
                 if sel_start < sel_end || includes_newline {
-                    let y = bounds.top() + line_height * idx as f32 - scroll_y;
+                    let y = bounds.top() + line_height * vr_ix as f32 - scroll_y;
                     if y + line_height < bounds.top() || y > bounds.bottom() {
                         continue;
                     }
+                    let para = &paragraphs[vr.paragraph_ix];
+                    let start_local = sel_start.saturating_sub(para.byte_range.start);
+                    let end_local = sel_end.saturating_sub(para.byte_range.start);
                     let x1 = (bounds.left()
-                        + layout.shaped.x_for_index(sel_start.saturating_sub(line_start))
+                        + (para.wrapped.unwrapped_layout.x_for_index(start_local) - vr.start_x)
+                            .max(px(0.))
                         - scroll_x)
                         .max(bounds.left());
                     let mut x2 = bounds.left()
-                        + layout.shaped.x_for_index(sel_end.saturating_sub(line_start))
+                        + (para.wrapped.unwrapped_layout.x_for_index(end_local) - vr.start_x)
+                            .max(px(0.))
                         - scroll_x;
                     if includes_newline {
-                        x2 = x2 + px(6.);
+                        x2 += px(6.);
                     }
                     x2 = x2.min(bounds.right());
                     if x2 > x1 {
@@ -1589,8 +1987,10 @@ impl<S: TextBoxBacking> Element for MultiLineTextElement<S> {
         );
 
         MultiLinePrepaint {
-            lines,
-            placeholder_line,
+            paragraphs,
+            visual_rows,
+            content_generation,
+            placeholder_lines,
             selections,
             cursor,
             line_height,
@@ -1632,47 +2032,61 @@ impl<S: TextBoxBacking> Element for MultiLineTextElement<S> {
             );
         }
 
-        if focused {
-            for quad in prepaint.selections.drain(..) {
-                window.paint_quad(quad);
-            }
-        }
-
-        if let Some(placeholder) = prepaint.placeholder_line.take() {
-            let _ = placeholder.paint(
-                bounds.origin,
-                prepaint.line_height,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-        } else {
-            for (idx, layout) in prepaint.lines.iter().enumerate() {
-                let y = bounds.top() + prepaint.line_height * idx as f32 - prepaint.scroll_y;
-                if y + prepaint.line_height < bounds.top() || y > bounds.bottom() {
-                    continue;
+        window.with_content_mask(Some(ContentMask::new(bounds)), |window| {
+            if focused {
+                for quad in prepaint.selections.drain(..) {
+                    window.paint_quad(quad);
                 }
-                let _ = layout.shaped.paint(
-                    point(bounds.left() - prepaint.scroll_x, y),
-                    prepaint.line_height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                );
             }
-        }
 
-        if focused
-            && window.is_window_active()
-            && cursor_visible
-            && let Some(cursor) = prepaint.cursor.take()
-        {
-            window.paint_quad(cursor);
-        }
+            if !prepaint.placeholder_lines.is_empty() {
+                let mut y = bounds.top();
+                for line in prepaint.placeholder_lines.drain(..) {
+                    let h = line.size(prepaint.line_height).height;
+                    if y <= bounds.bottom() {
+                        let _ = line.paint(
+                            point(bounds.left(), y),
+                            prepaint.line_height,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                    y += h;
+                }
+            } else {
+                for para in &prepaint.paragraphs {
+                    let y = bounds.top()
+                        + prepaint.line_height * para.first_visual_row as f32
+                        - prepaint.scroll_y;
+                    let para_height = prepaint.line_height * para.visual_row_count as f32;
+                    if y + para_height < bounds.top() || y > bounds.bottom() {
+                        continue;
+                    }
+                    let _ = para.wrapped.paint(
+                        point(bounds.left() - prepaint.scroll_x, y),
+                        prepaint.line_height,
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+            }
 
-        let lines = std::mem::take(&mut prepaint.lines);
+            if focused
+                && window.is_window_active()
+                && cursor_visible
+                && let Some(cursor) = prepaint.cursor.take()
+            {
+                window.paint_quad(cursor);
+            }
+        });
+
+        let paragraphs = std::mem::take(&mut prepaint.paragraphs);
+        let visual_rows = std::mem::take(&mut prepaint.visual_rows);
+        let content_generation = prepaint.content_generation;
         let line_height = prepaint.line_height;
         let scroll_x = prepaint.scroll_x;
         let scroll_y = prepaint.scroll_y;
@@ -1680,7 +2094,9 @@ impl<S: TextBoxBacking> Element for MultiLineTextElement<S> {
         let cursor_scroll_sync = prepaint.cursor_scroll_sync;
         self.state.update(cx, |backing, _cx| {
             let state = backing.textbox_mut();
-            state.last_lines = lines;
+            state.last_paragraphs = paragraphs;
+            state.last_visual_rows = visual_rows;
+            state.last_layout_generation = content_generation;
             state.last_bounds = Some(bounds);
             state.last_line_height = line_height;
             state.scroll_x = scroll_x;
@@ -1762,11 +2178,13 @@ fn render_textbox_backing<S: TextBoxBacking>(
         let tb = this.textbox_mut();
         let metrics = textbox_metrics(tb.size);
         tb.last_line_height = metrics.1;
-        let content_height = metrics.1 * tb.line_count() as f32;
-        let view_height = metrics.1 * tb.effective_rows() as f32;
-        let max_scroll = (content_height - view_height).max(px(0.));
-        tb.scroll_y = tb.scroll_y.clamp(px(0.), max_scroll);
-        tb.scroll_extent.set((tb.scroll_y, max_scroll));
+        if !tb.soft_wrap || tb.content.is_empty() || tb.has_fresh_layout() {
+            let content_height = metrics.1 * tb.visual_line_count() as f32;
+            let view_height = metrics.1 * tb.effective_rows() as f32;
+            let max_scroll = (content_height - view_height).max(px(0.));
+            tb.scroll_y = tb.scroll_y.clamp(px(0.), max_scroll);
+            tb.scroll_extent.set((tb.scroll_y, max_scroll));
+        }
         metrics
     };
 
@@ -1782,6 +2200,7 @@ fn render_textbox_backing<S: TextBoxBacking>(
                     let cursor = tb.cursor_offset();
                     tb.selected_range = cursor..cursor;
                     tb.selection_reversed = false;
+                    tb.cursor_affinity_upstream = false;
                     tb.preferred_x = None;
                     window.notify_text_selection_changed(&tb.focus_handle);
                 }
@@ -2166,6 +2585,11 @@ impl AutoGrowInputState {
         self.inner.scroll_extent_value()
     }
 
+    #[cfg(test)]
+    pub(crate) fn scroll_x_value(&self) -> Pixels {
+        self.inner.scroll_x_value()
+    }
+
     /// Sets initial text content.
     pub fn default_value(mut self, value: impl Into<String>) -> Self {
         self.inner = self.inner.default_value(value);
@@ -2195,6 +2619,15 @@ impl AutoGrowInputState {
     /// At 1 line, outer height matches [`super::Input`] of the same [`ComponentSize`].
     pub fn size(mut self, size: ComponentSize) -> Self {
         self.inner = self.inner.size(size);
+        self
+    }
+
+    /// Enables or disables soft word-wrapping at the input's width (default `true`).
+    ///
+    /// When enabled, long lines wrap visually onto multiple rows and expand height
+    /// automatically up to `max_rows` instead of scrolling horizontally.
+    pub fn soft_wrap(mut self, enabled: bool) -> Self {
+        self.inner = self.inner.soft_wrap(enabled);
         self
     }
 
@@ -2246,9 +2679,19 @@ impl AutoGrowInputState {
         self.inner.selected_range()
     }
 
-    /// Returns the number of lines in the current text.
+    /// Returns the number of hard (`\n`-delimited) lines in the current text.
     pub fn line_count(&self) -> usize {
         self.inner.line_count()
+    }
+
+    /// Returns the number of visual display rows after soft-wrapping at the current width.
+    pub fn visual_line_count(&self) -> usize {
+        self.inner.visual_line_count()
+    }
+
+    /// Returns whether soft word-wrapping is enabled.
+    pub fn is_soft_wrap(&self) -> bool {
+        self.inner.is_soft_wrap()
     }
 
     /// Returns the number of visible rows currently rendered (`min_rows..=max_rows`).
@@ -2312,6 +2755,11 @@ impl AutoGrowInputState {
     pub fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) {
         self.inner.read_only = read_only;
         cx.notify();
+    }
+
+    /// Updates soft word-wrapping dynamically.
+    pub fn set_soft_wrap(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.inner.set_soft_wrap_in(enabled, cx);
     }
 }
 
@@ -2409,10 +2857,7 @@ impl EntityInputHandler for AutoGrowInputState {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Vec<Bounds<Pixels>> {
-        self.inner
-            .bounds_for_range_in(range_utf16, bounds)
-            .into_iter()
-            .collect()
+        self.inner.selection_bounds_for_range_in(range_utf16, bounds)
     }
 
     fn character_index_for_point(

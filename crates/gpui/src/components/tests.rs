@@ -271,6 +271,346 @@ fn autogrow_input_grows_caps_shrinks_and_handles_enter_vs_shift_enter(cx: &mut T
 }
 
 #[gpui::test]
+fn autogrow_input_soft_wraps_grows_caps_and_scrolls_single_paragraph(cx: &mut TestAppContext) {
+    use crate::{Modifiers, MouseButton, ScrollDelta, ScrollEvent, div, point};
+    cx.update(init_components);
+
+    struct PromptRowView {
+        ag: Entity<AutoGrowInputState>,
+    }
+
+    impl Render for PromptRowView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().p(px(12.)).child(
+                div()
+                    .w(px(300.))
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(px(8.))
+                    .child(div().flex_1().min_w_0().child(auto_grow_input(&self.ag)))
+                    .child(button("type-in").label("Type In")),
+            )
+        }
+    }
+
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let ag = cx.new(|cx| {
+            AutoGrowInputState::new(cx)
+                .placeholder("Write a follow-up prompt...")
+                .min_rows(1)
+                .max_rows(4)
+        });
+        PromptRowView { ag }
+    });
+    let ag = view.read_with(cx, |v, _| v.ag.clone());
+
+    // Starts at 1-row height with soft_wrap enabled by default
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+    let h1 = ag.read_with(cx, |s, _| {
+        assert!(s.is_soft_wrap());
+        assert_eq!(s.line_count(), 1);
+        assert_eq!(s.visual_line_count(), 1);
+        assert_eq!(s.effective_rows(), 1);
+        assert_eq!(s.scroll_extent_value(), (px(0.), px(0.)));
+        s.last_bounds().expect("painted bounds").size.height
+    });
+
+    // Type a single paragraph with no hard newlines long enough to wrap onto 2..=4 visual rows
+    let medium = "Please change deployment path to /secure-file-transfer";
+    ag.update_in(cx, |state, window, cx| {
+        window.focus(&state.focus_handle(cx), cx);
+        state.replace_text_in_range(None, medium, window, cx);
+    });
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+
+    let (wrapped_rows, bounds) = ag.read_with(cx, |s, _| {
+        assert_eq!(s.line_count(), 1, "single paragraph should remain 1 hard line");
+        let vr = s.visual_line_count();
+        assert!(
+            (2..=4).contains(&vr),
+            "expected medium paragraph to wrap onto 2..=4 visual rows, got {vr}"
+        );
+        assert_eq!(s.effective_rows(), vr);
+        assert_eq!(s.scroll_x_value(), px(0.));
+        assert_eq!(s.scroll_extent_value().1, px(0.));
+        let b = s.last_bounds().expect("painted bounds");
+        assert_eq!(b.size.height, h1 * vr as f32);
+        (vr, b)
+    });
+
+    // Visual-row navigation: Up from end of wrapped paragraph lands inside previous visual row
+    let end_offset = medium.len();
+    cx.dispatch_action(textbox::textbox_actions::Up);
+    cx.run_until_parked();
+    let after_up = ag.read_with(cx, |s, _| s.selected_range().start);
+    assert!(
+        after_up > 0 && after_up < end_offset,
+        "Up in wrapped single paragraph should step up one visual row, got {after_up} (len={end_offset})"
+    );
+
+    // Home / End move to start / end of the current visual row, and Down from row 0's soft-wrap
+    // boundary steps cleanly into row 1 without getting stuck.
+    cx.dispatch_action(textbox::textbox_actions::DocStart);
+    cx.run_until_parked();
+    assert_eq!(ag.read_with(cx, |s, _| s.selected_range().start), 0);
+
+    cx.dispatch_action(textbox::textbox_actions::LineEnd);
+    cx.run_until_parked();
+    let row0_end = ag.read_with(cx, |s, _| s.selected_range().start);
+    assert!(
+        row0_end > 0 && row0_end < end_offset,
+        "LineEnd on wrapped row 0 should land at soft-wrap boundary, got {row0_end}"
+    );
+
+    cx.dispatch_action(textbox::textbox_actions::Down);
+    cx.run_until_parked();
+    let row1_after_down = ag.read_with(cx, |s, _| s.selected_range().start);
+    assert!(
+        row1_after_down > row0_end,
+        "Down from soft-wrap boundary ({row0_end}) should advance into row 1, got {row1_after_down}"
+    );
+
+    cx.dispatch_action(textbox::textbox_actions::LineStart);
+    cx.run_until_parked();
+    let row1_start = ag.read_with(cx, |s, _| s.selected_range().start);
+    assert_eq!(
+        row1_start, row0_end,
+        "LineStart on row 1 should land at row 1's start (same byte offset as row 0's wrap boundary)"
+    );
+
+    // Mouse hit-testing across wrapped visual rows hits distinct offsets on row 0 vs row 1
+    let click_row0 = point(bounds.left() + px(24.), bounds.top() + h1 * 0.5);
+    let click_row1 = point(bounds.left() + px(24.), bounds.top() + h1 * 1.5);
+    cx.simulate_mouse_down(click_row0, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(click_row0, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    let off0 = ag.read_with(cx, |s, _| s.selected_range().start);
+
+    cx.simulate_mouse_down(click_row1, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(click_row1, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    let off1 = ag.read_with(cx, |s, _| s.selected_range().start);
+    assert!(
+        off0 < row0_end && off1 > row0_end,
+        "expected row 0 click ({off0}) < wrap boundary ({row0_end}) < row 1 click ({off1})"
+    );
+
+    // Multi-row selection bounds across wrapped rows return one rect per covered visual row
+    let sel_rects = ag.update_in(cx, |state, window, cx| {
+        let len_utf16 = state.value().encode_utf16().count();
+        state.selection_bounds_for_range(0..len_utf16, bounds, window, cx)
+    });
+    assert_eq!(
+        sel_rects.len(),
+        wrapped_rows,
+        "expected one selection rect per visual row"
+    );
+    for pair in sel_rects.windows(2) {
+        assert!(pair[1].origin.y > pair[0].origin.y);
+    }
+
+    // Grow past max_rows(4) using a long single paragraph -> caps height at 4 rows & enables vertical scroll
+    let long = "Please make sure there is never any need to merge the chunks into the 10G file at server, \
+                and only notify users before proceeding if the file is bigger than 1G so they can proceed \
+                or cancel cleanly without unexpected upload pauses or horizontal clipping.";
+    ag.update(cx, |state, cx| state.set_value(long, cx));
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+
+    let (scroll_at_bottom, max_scroll, capped_bounds) = ag.read_with(cx, |s, _| {
+        assert_eq!(s.line_count(), 1);
+        assert!(
+            s.visual_line_count() > 4,
+            "expected > 4 wrapped rows, got {}",
+            s.visual_line_count()
+        );
+        assert_eq!(s.effective_rows(), 4);
+        let b = s.last_bounds().expect("painted bounds");
+        assert_eq!(b.size.height, h1 * 4.0);
+        let (sy, max_sy) = s.scroll_extent_value();
+        assert!(max_sy > px(0.), "expected vertical scroll past max_rows");
+        (sy, max_sy, b)
+    });
+    assert!(
+        scroll_at_bottom > px(0.),
+        "caret at end of long wrapped paragraph should auto-scroll down (max_scroll={max_scroll:?})"
+    );
+
+    // Mouse wheel scrolling up moves scroll_y toward 0 and persists across a refresh
+    cx.simulate_event(ScrollEvent {
+        position: capped_bounds.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), h1)),
+        ..Default::default()
+    });
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+    let (after_wheel, _) = ag.read_with(cx, |s, _| s.scroll_extent_value());
+    assert!(
+        after_wheel < scroll_at_bottom,
+        "expected wheel scroll up to decrease scroll_y from {scroll_at_bottom:?}, got {after_wheel:?}"
+    );
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        ag.read_with(cx, |s, _| s.scroll_extent_value().0),
+        after_wheel,
+        "manual scroll position should not snap back on subsequent render"
+    );
+
+    // Clearing shrinks cleanly back to 1 row and resets scroll
+    ag.update(cx, |state, cx| state.set_value_silent(String::new(), cx));
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+    ag.read_with(cx, |s, _| {
+        assert_eq!(s.line_count(), 1);
+        assert_eq!(s.visual_line_count(), 1);
+        assert_eq!(s.effective_rows(), 1);
+        assert_eq!(s.scroll_extent_value(), (px(0.), px(0.)));
+        assert_eq!(s.last_bounds().unwrap().size.height, h1);
+    });
+}
+
+#[gpui::test]
+fn textbox_soft_wrap_opt_out_and_dynamic_toggle(cx: &mut TestAppContext) {
+    use crate::div;
+    cx.update(init_components);
+
+    struct NarrowInputView {
+        ag: Entity<AutoGrowInputState>,
+    }
+
+    impl Render for NarrowInputView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().p(px(12.)).child(div().w(px(200.)).child(auto_grow_input(&self.ag)))
+        }
+    }
+
+    let long_single_line = "This is a single long line without any newline characters that must wrap when enabled";
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let ag = cx.new(|cx| {
+            AutoGrowInputState::new(cx)
+                .min_rows(1)
+                .max_rows(5)
+                .soft_wrap(false)
+                .default_value(long_single_line)
+        });
+        NarrowInputView { ag }
+    });
+    let ag = view.read_with(cx, |v, _| v.ag.clone());
+
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+    let h1 = ag.read_with(cx, |s, _| {
+        assert!(!s.is_soft_wrap());
+        assert_eq!(s.line_count(), 1);
+        assert_eq!(s.visual_line_count(), 1);
+        assert_eq!(s.effective_rows(), 1);
+        assert!(
+            s.scroll_x_value() > px(0.),
+            "unwrapped long line with caret at end should scroll horizontally"
+        );
+        s.last_bounds().expect("painted bounds").size.height
+    });
+
+    // Dynamically enabling soft_wrap expands height immediately and resets scroll_x
+    ag.update(cx, |s, cx| s.set_soft_wrap(true, cx));
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+    ag.read_with(cx, |s, _| {
+        assert!(s.is_soft_wrap());
+        assert_eq!(s.line_count(), 1);
+        assert!(s.visual_line_count() >= 3);
+        assert_eq!(s.effective_rows(), s.visual_line_count().min(5));
+        assert_eq!(s.scroll_x_value(), px(0.));
+        assert_eq!(
+            s.last_bounds().unwrap().size.height,
+            h1 * s.effective_rows() as f32
+        );
+    });
+
+    // Dynamically disabling soft_wrap collapses back to 1 row
+    ag.update(cx, |s, cx| s.set_soft_wrap(false, cx));
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+    ag.read_with(cx, |s, _| {
+        assert!(!s.is_soft_wrap());
+        assert_eq!(s.visual_line_count(), 1);
+        assert_eq!(s.effective_rows(), 1);
+        assert_eq!(s.last_bounds().unwrap().size.height, h1);
+    });
+}
+
+#[gpui::test]
+fn textbox_fixed_height_soft_wrap_scrolls_vertically_and_wraps_long_tokens(cx: &mut TestAppContext) {
+    use crate::{ScrollDelta, ScrollEvent, div, point};
+    cx.update(init_components);
+
+    struct NarrowTextBoxView {
+        tb: Entity<TextBoxState>,
+    }
+
+    impl Render for NarrowTextBoxView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().p(px(12.)).child(div().w(px(180.)).child(text_box(&self.tb)))
+        }
+    }
+
+    let unbreakable_token =
+        "https://outpost.example.com/deployments/secure-file-transfer/v2/chunks/without-any-spaces-or-breaks";
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let tb = cx.new(|cx| TextBoxState::new(cx).rows(2).default_value(unbreakable_token));
+        NarrowTextBoxView { tb }
+    });
+    let tb = view.read_with(cx, |v, _| v.tb.clone());
+
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+
+    let (bounds, max_scroll) = tb.read_with(cx, |s, _| {
+        assert!(s.is_soft_wrap());
+        assert_eq!(s.line_count(), 1);
+        assert!(
+            s.visual_line_count() >= 4,
+            "expected long unbreakable token to wrap onto >= 4 visual rows, got {}",
+            s.visual_line_count()
+        );
+        assert_eq!(s.effective_rows(), 2);
+        let (_, max_sy) = s.scroll_extent_value();
+        assert!(max_sy > px(0.), "expected vertical scroll in fixed-height TextBox");
+        (s.last_bounds().expect("painted bounds"), max_sy)
+    });
+
+    // Focus and jump to DocStart -> scroll_y resets to 0
+    tb.update_in(cx, |state, window, cx| {
+        window.focus(&state.focus_handle(cx), cx);
+    });
+    cx.dispatch_action(textbox::textbox_actions::DocStart);
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+    assert_eq!(tb.read_with(cx, |s, _| s.scroll_extent_value().0), px(0.));
+
+    // Wheel scroll down moves scroll_y > 0 and does not clamp back to 0 on refresh
+    cx.simulate_event(ScrollEvent {
+        position: bounds.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-24.))),
+        ..Default::default()
+    });
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+    let scrolled = tb.read_with(cx, |s, _| s.scroll_extent_value().0);
+    assert!(
+        scrolled > px(0.) && scrolled <= max_scroll,
+        "expected wheel scroll down in (0, {max_scroll:?}], got {scrolled:?}"
+    );
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+    assert_eq!(tb.read_with(cx, |s, _| s.scroll_extent_value().0), scrolled);
+}
+
+#[gpui::test]
 fn input_shift_up_down_selection_and_blur_clears_selection(cx: &mut TestAppContext) {
     cx.update(init_components);
 
