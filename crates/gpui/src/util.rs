@@ -150,14 +150,26 @@ pub(crate) fn round_stroke_to_device_pixel(logical: f32, scale_factor: f32) -> f
     }
 }
 
+/// Snaps values within IEEE-754 `f32` round-trip noise of an integer device pixel back to that
+/// exact integer so outward floor/ceil snapping (`cover_bounds`, measured sizes) does not expand
+/// an already device-pixel-snapped coordinate by 1dp after `(a / scale) + ((b - a) / scale)`.
+#[inline]
+fn snap_near_device_pixel_integer(scaled: f32) -> Option<f32> {
+    let nearest = scaled.round();
+    let eps = (scaled.abs() * 4.0 * f32::EPSILON).max(1e-5);
+    ((scaled - nearest).abs() <= eps).then_some(nearest)
+}
+
 #[inline]
 pub(crate) fn floor_to_device_pixel(logical: f32, scale_factor: f32) -> f32 {
-    (logical * scale_factor).floor()
+    let scaled = logical * scale_factor;
+    snap_near_device_pixel_integer(scaled).unwrap_or_else(|| scaled.floor())
 }
 
 #[inline]
 pub(crate) fn ceil_to_device_pixel(logical: f32, scale_factor: f32) -> f32 {
-    (logical * scale_factor).ceil()
+    let scaled = logical * scale_factor;
+    snap_near_device_pixel_integer(scaled).unwrap_or_else(|| scaled.ceil())
 }
 
 #[cfg(test)]
@@ -214,6 +226,29 @@ mod tests {
         assert_eq!(round_to_device_pixel(2.0, 2.0), 4.0);
         assert_eq!(floor_to_device_pixel(2.0, 2.0), 4.0);
         assert_eq!(ceil_to_device_pixel(2.0, 2.0), 4.0);
+
+        // Device-pixel bounds round-tripped through logical f32 (`origin / s` + `(far - origin) / s`)
+        // must not expand outward by 1dp due to 1-2 ULP f32 overshoot at fractional DPI scales.
+        for scale in [1.25_f32, 4.0 / 3.0, 1.5, 1.75, 2.25, 2.5, 2.75] {
+            for origin_dp in [1, 47, 84, 211, 1023] {
+                for width_dp in [18, 212, 643, 1409] {
+                    let far_dp = origin_dp + width_dp;
+                    let origin_logical = origin_dp as f32 / scale;
+                    let width_logical = width_dp as f32 / scale;
+                    let far_logical = origin_logical + width_logical;
+                    assert_eq!(
+                        floor_to_device_pixel(origin_logical, scale),
+                        origin_dp as f32,
+                        "scale={scale} origin_dp={origin_dp}"
+                    );
+                    assert_eq!(
+                        ceil_to_device_pixel(far_logical, scale),
+                        far_dp as f32,
+                        "scale={scale} origin_dp={origin_dp} far_dp={far_dp}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

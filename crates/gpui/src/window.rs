@@ -11771,6 +11771,31 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    fn test_device_pixel_snapped_content_mask_matches_snap_bounds_at_fractional_scales(
+        cx: &mut TestAppContext,
+    ) {
+        test_paint_at_scales(cx, |window| {
+            let scale = window.scale_factor();
+            // Simulate Taffy's layout_bounds() output: integer device-pixel corners divided by scale
+            // (all inside the test window's 1000px viewport).
+            for (origin_dp, far_dp) in [(84_f32, 727_f32), (47., 259.), (1., 208.), (211., 987.)] {
+                let bounds = Bounds::new(
+                    point(px(origin_dp / scale), px(0.)),
+                    size(px((far_dp - origin_dp) / scale), px(40.)),
+                );
+                window.with_content_mask(Some(ContentMask::new(bounds)), |window| {
+                    let mask = window.snapped_content_mask().bounds;
+                    let quad = window.snap_bounds(bounds);
+                    assert_eq!(
+                        mask, quad,
+                        "non-rounded content_mask must match snap_bounds at scale={scale} for [{origin_dp}, {far_dp}]"
+                    );
+                });
+            }
+        });
+    }
+
     #[test]
     fn test_rounded_content_mask_intersect_and_overflow_mask() {
         use crate::{AbsoluteLength, Corners, Edges, Overflow, Style};
