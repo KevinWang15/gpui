@@ -1297,17 +1297,6 @@ pub(crate) fn parse_blocks_with_options(src: &str, math_enabled: bool) -> Vec<Md
     }
 }
 
-#[cfg(test)]
-pub(crate) fn parse_inlines(text: &str) -> Vec<MdInlineNode> {
-    let blocks = parse_blocks(text);
-    for blk in blocks {
-        if let MdBlock::Paragraph(inlines) = blk {
-            return inlines;
-        }
-    }
-    Vec::new()
-}
-
 // ---------------------------------------------------------------------------
 // Single-StyledText Inline Compilation
 // ---------------------------------------------------------------------------
@@ -1340,29 +1329,6 @@ struct ActiveInlineStyle {
     footnote_ref: bool,
     muted_placeholder: bool,
     link: Option<String>,
-}
-
-#[cfg(test)]
-pub(crate) fn compile_inline_text(
-    src: &str,
-    base_weight: FontWeight,
-    code_color: Hsla,
-    link_color: Hsla,
-    muted_color: Hsla,
-    mono_font: Option<&SharedString>,
-    resolve_link: &Option<LinkResolver>,
-) -> CompiledInlineText {
-    let nodes = parse_inlines(src);
-    compile_inline_nodes(
-        &nodes,
-        base_weight,
-        code_color,
-        link_color,
-        link_color,
-        muted_color,
-        mono_font,
-        resolve_link,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4138,6 +4104,127 @@ mod tests {
     use super::*;
     use crate::components::theme::init_components;
     use crate::TestAppContext;
+
+    #[test]
+    fn markdown_nested_inline_parsing_and_compilation() {
+        use crate::hsla;
+
+        let fg = hsla(0., 0., 0.1, 1.);
+        let primary = hsla(0.65, 0.7, 0.5, 1.);
+        let muted = hsla(0., 0., 0.45, 1.);
+        let mono = SharedString::from("Consolas");
+
+        let compile = |src| {
+            let mut blocks = parse_blocks(src).into_iter();
+            let Some(MdBlock::Paragraph(nodes)) = blocks.next() else {
+                panic!("expected a paragraph");
+            };
+            compile_inline_nodes(
+                &nodes,
+                FontWeight::NORMAL,
+                fg,
+                primary,
+                primary,
+                muted,
+                Some(&mono),
+                &None,
+            )
+        };
+
+        // Nested inline code retains both the code pill and bold weight.
+        let compiled = compile("**3. `warnings: []` does not mean visually clean.**");
+        assert_eq!(
+            compiled.text,
+            "3. warnings: [] does not mean visually clean."
+        );
+        assert_eq!(compiled.code_ranges.len(), 1);
+        assert_eq!(
+            &compiled.text[compiled.code_ranges[0].clone()],
+            "warnings: []"
+        );
+        assert_eq!(compiled.font_family_overrides.len(), 1);
+        assert_eq!(compiled.font_family_overrides[0].0, compiled.code_ranges[0]);
+        assert_eq!(compiled.font_family_overrides[0].1.as_ref(), "Consolas");
+        // Every range inside bold carries SEMIBOLD, including the nested inline code range.
+        assert!(
+            compiled
+                .highlights
+                .iter()
+                .all(|(_, hl)| hl.font_weight == Some(FontWeight::SEMIBOLD))
+        );
+
+        // Snake_case & arithmetic asterisks must NOT spuriously italicize, while word-bounded
+        //    underscores, multi-backticks, balanced link URLs, escapes, and blocked images work.
+        let tricky = concat!(
+            "Call `pane_render_preview` with ``a `b` c`` for 3 * 4 * 5 = 60, ",
+            "snake_case_name, _italic_, \\*escaped\\*, ",
+            "[**`Docs` (v1)**](https://example.com/Rust_(lang)), ",
+            "[bad](javascript:alert(1)), and ![pic](https://evil.test/x.png)."
+        );
+        let c2 = compile(tricky);
+        assert_eq!(
+            c2.text,
+            concat!(
+                "Call pane_render_preview with a `b` c for 3 * 4 * 5 = 60, ",
+                "snake_case_name, italic, *escaped*, ",
+                "Docs (v1), ",
+                "bad, and [Image not shown: pic]."
+            )
+        );
+        assert_eq!(c2.code_ranges.len(), 3);
+        assert_eq!(&c2.text[c2.code_ranges[0].clone()], "pane_render_preview");
+        assert_eq!(&c2.text[c2.code_ranges[1].clone()], "a `b` c");
+        assert_eq!(&c2.text[c2.code_ranges[2].clone()], "Docs");
+        assert_eq!(c2.link_ranges.len(), 1);
+        assert_eq!(&c2.text[c2.link_ranges[0].0.clone()], "Docs (v1)");
+        assert_eq!(c2.link_ranges[0].1, "https://example.com/Rust_(lang)");
+        // Verify strictly sorted, non-overlapping highlights on UTF-8 char boundaries.
+        let mut prev_end = 0usize;
+        for (r, _) in &c2.highlights {
+            assert!(r.start >= prev_end && r.start < r.end && r.end <= c2.text.len());
+            assert!(c2.text.is_char_boundary(r.start) && c2.text.is_char_boundary(r.end));
+            prev_end = r.end;
+        }
+        assert!(
+            c2.highlights
+                .iter()
+                .any(|(r, hl)| &c2.text[r.clone()] == "italic"
+                    && hl.font_style == Some(FontStyle::Italic))
+        );
+
+        // List continuation lines stay joined into their parent item.
+        let blocks =
+            parse_blocks("- **Alignment:**\n  the clock sits on the optical baseline.\n- Next");
+        assert_eq!(blocks.len(), 1);
+        let MdBlock::List { start, items } = &blocks[0] else {
+            panic!("expected list block");
+        };
+        assert_eq!(*start, None);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].blocks.len(), 1);
+        assert!(
+            matches!(&items[0].blocks[0], MdBlock::Paragraph(inlines) if inlines.len() >= 2),
+            "continuation line must remain joined in the first list item paragraph: {:?}",
+            items[0].blocks
+        );
+
+        // Compact inline-code pill height strictly smaller than line_height with breathing room.
+        let (top, bottom) =
+            compute_inline_code_pill_vertical_bounds(px(10.), px(21.), px(11.5), px(3.2));
+        let pill_h = bottom - top;
+        assert!(
+            top > px(11.5),
+            "top should leave inset below line top: {top:?}"
+        );
+        assert!(
+            bottom < px(29.5),
+            "bottom should leave inset above line bottom: {bottom:?}"
+        );
+        assert!(
+            pill_h >= px(15.) && pill_h <= px(18.),
+            "inline code pill height should be compact (~16-17.5px on 21px line): {pill_h:?}"
+        );
+    }
 
     #[test]
     fn pulldown_cmark_parses_gfm_alerts_nested_lists_tables_math_and_safe_html() {

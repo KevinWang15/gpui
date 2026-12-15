@@ -278,6 +278,22 @@ mod tests {
     }
 
     #[crate::test]
+    fn releasing_at_fling_speed_does_not_consume_the_next_tap(cx: &mut TestAppContext) {
+        use TouchPhase::*;
+        let (cx, list) = setup(cx);
+        touch(cx, Started, 10.);
+        for y in [38., 66., 94., 122.] {
+            cx.executor().advance_clock(Duration::from_millis(12));
+            touch(cx, Moved, y);
+        }
+        touch(cx, Ended, 122.);
+        touch(cx, Started, 120.);
+        touch(cx, Ended, 120.);
+        assert_eq!(list.requests.get(), 1);
+        assert_eq!(list.taps.get(), 1);
+    }
+
+    #[crate::test]
     fn cancellation_reversal_and_a_short_pull_never_refresh(cx: &mut TestAppContext) {
         use TouchPhase::*;
         let (cx, list) = setup(cx);
