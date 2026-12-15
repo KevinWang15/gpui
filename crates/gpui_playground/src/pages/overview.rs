@@ -72,7 +72,7 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
             Page::Mobile,
             LucideIcon::Smartphone,
             "Mobile",
-            "Try 15 mobile controls, including sheets, swipe actions, pickers and interactive navigation.",
+            "Try 25 mobile examples, including sheets, touch editing, gestures and adaptive screens.",
         ),
         (
             Page::LucideIcons,
@@ -225,9 +225,10 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
         .child(
             alert("Pro tip: Live Theme, Accent & Event Inspector")
                 .info()
-                .description(
-                    "Try clicking the accent color dots or Light/Dark button in the top navbar, open the Event Inspector to watch live GPUI events, or press Cmd/Ctrl+K to filter pages.",
-                ),
+                .description(format!(
+                    "Change the theme in the top bar, watch live events in the Event Inspector, or press {} to open Commands.",
+                    crate::COMMANDS_KEY.1,
+                )),
         )
         .child(tiles)
 }

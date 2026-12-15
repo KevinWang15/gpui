@@ -1,6 +1,7 @@
 //! Cross-platform samples, using GPUI's touch recognizer even on desktop.
 mod catalog;
 mod device;
+mod patterns;
 mod samples;
 
 use crate::code_box::code_snippet;
@@ -13,6 +14,8 @@ use gpui::{Context, Entity, FontWeight, IntoElement, Window, div, prelude::*, px
 
 pub struct MobileDemo {
     device: Device,
+    patterns: patterns::Patterns,
+    step_scroll: gpui::ScrollHandle,
     current: usize,
     updates: usize,
     refreshing: bool,
@@ -38,6 +41,8 @@ impl MobileDemo {
     pub fn new(cx: &mut Context<PlaygroundApp>) -> Self {
         Self {
             device: Device::default(),
+            patterns: patterns::Patterns::new(cx),
+            step_scroll: gpui::ScrollHandle::new(),
             current: 0,
             updates: 0,
             refreshing: false,
@@ -66,7 +71,14 @@ impl MobileDemo {
                 "Install dependencies",
                 "Run tests",
                 "Build package",
-                "Publish artifacts",
+                "Sign package",
+                "Upload artifacts",
+                "Run staging checks",
+                "Update documentation",
+                "Publish release",
+                "Notify the team",
+                "Archive logs",
+                "Clean workspace",
             ],
             result: String::new(),
             created: Vec::new(),
@@ -79,7 +91,7 @@ impl MobileDemo {
     fn select(&mut self, index: usize) {
         self.current = index;
         self.open = false;
-        self.keyboard = false;
+        self.keyboard = index == catalog::Sample::Accessory as usize;
         self.notice = None;
         self.result.clear();
     }
@@ -96,6 +108,33 @@ pub fn render(
     let narrow = window.viewport_size().width < px(1000.);
     let current = &EXAMPLES[demo.current];
     let hover = t.primary_soft;
+    let patterns = demo.current >= catalog::PATTERNS;
+    let switcher = div()
+        .flex()
+        .gap(px(3.))
+        .pb(px(6.))
+        .child(
+            button("controls")
+                .ghost()
+                .size(ComponentSize::Sm)
+                .label("Controls")
+                .selected(!patterns)
+                .on_click(cx.listener(|a, _, _, cx| {
+                    a.mobile.select(0);
+                    cx.notify();
+                })),
+        )
+        .child(
+            button("patterns")
+                .ghost()
+                .size(ComponentSize::Sm)
+                .label("Patterns")
+                .selected(patterns)
+                .on_click(cx.listener(|a, _, _, cx| {
+                    a.mobile.select(catalog::PATTERNS);
+                    cx.notify();
+                })),
+        );
     let catalog = div()
         .id("mobile-examples")
         .flex_shrink_0()
@@ -106,35 +145,42 @@ pub fn render(
         .bg(t.surface)
         .when(!narrow, |d| d.w(px(203.)))
         .when(narrow, |d| d.w_full().h(px(120.)).overflow_y_scroll())
-        .children(EXAMPLES.iter().enumerate().map(|(i, item)| {
-            let active = i == demo.current;
-            div()
-                .id(("example", i))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .px(px(10.))
-                .h(px(36.))
-                .text_size(px(13.5))
-                .rounded(px(8.))
-                .cursor_pointer()
-                .hover(move |s| s.bg(hover))
-                .when(active, |d| {
-                    d.bg(t.primary_soft)
-                        .text_color(t.primary)
-                        .font_weight(FontWeight::SEMIBOLD)
-                })
-                .child(Icon::new(item.icon).size(px(16.)).color(if active {
-                    t.primary
-                } else {
-                    t.muted_foreground
-                }))
-                .child(item.name)
-                .on_click(cx.listener(move |app, _, _, cx| {
-                    app.mobile.select(i);
-                    cx.notify();
-                }))
-        }));
+        .child(switcher)
+        .children(
+            EXAMPLES
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| (*i >= catalog::PATTERNS) == patterns)
+                .map(|(i, item)| {
+                    let active = i == demo.current;
+                    div()
+                        .id(("example", i))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .px(px(10.))
+                        .h(px(36.))
+                        .text_size(px(13.5))
+                        .rounded(px(8.))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(hover))
+                        .when(active, |d| {
+                            d.bg(t.primary_soft)
+                                .text_color(t.primary)
+                                .font_weight(FontWeight::SEMIBOLD)
+                        })
+                        .child(Icon::new(item.icon).size(px(16.)).color(if active {
+                            t.primary
+                        } else {
+                            t.muted_foreground
+                        }))
+                        .child(item.name)
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            app.mobile.select(i);
+                            cx.notify();
+                        }))
+                }),
+        );
     let controls = div()
         .flex()
         .items_center()

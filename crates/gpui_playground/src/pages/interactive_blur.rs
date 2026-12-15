@@ -540,7 +540,7 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
                 this.command_palette.update(cx, |p, cx| p.open(window, cx));
             }),
         )
-        .with_shortcut("⌘K"),
+        .with_shortcut(crate::COMMANDS_KEY.1),
         MenuEntry::item_with_icon(
             "Open Inspector Drawer",
             LucideIcon::PanelRightOpen,
@@ -594,7 +594,7 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
                 .child(
                     card_header()
                         .bordered()
-                        .child(card_title("CommandPalette (⌘K) & Slide-Over Drawer"))
+                        .child(card_title("Command palette & slide-over drawer"))
                         .child(card_description(
                             "Fuzzy keyboard command runner and edge-docked sheet panel with GPU backdrop blur.",
                         )),
@@ -609,7 +609,7 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
                                     button("launch-cmd-palette")
                                         .primary()
                                         .leading_icon(LucideIcon::Search)
-                                        .label("Open Command Palette (⌘K)")
+                                        .label(format!("Open Command Palette ({})", crate::COMMANDS_KEY.1))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.command_palette
                                                 .update(cx, |p, cx| p.open(window, cx));
@@ -669,7 +669,7 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
                             div()
                                 .text_size(px(12.))
                                 .text_color(theme.muted_foreground)
-                                .child("Press ⌘K / Ctrl+K anywhere in the Playground to jump pages, flip themes, or run actions."),
+                                .child(format!("Press {} to jump to a page, switch themes or run an action.", crate::COMMANDS_KEY.1)),
                         ),
                 ),
         )
@@ -2082,13 +2082,13 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
         .w_full()
         .child(
             page_header("Interactive & Blur Components")
-                .description("Composable LiquidGlass optical lens & floating bar, physical GPU ViewTransitions, BlurContainer, LoadingOverlay, Spinners, CommandPalette (⌘K), Drawer, ContextMenu, SplitPane, NumberInput, Stepper, Rating, CopyButton, and PinInput.")
+                .description("Composable LiquidGlass optical lens & floating bar, physical GPU ViewTransitions, BlurContainer, LoadingOverlay, Spinners, CommandPalette, Drawer, ContextMenu, SplitPane, NumberInput, Stepper, Rating, CopyButton, and PinInput.")
                 .action(
                     button("hdr-cmd-k")
                         .secondary()
                         .size(ComponentSize::Sm)
                         .leading_icon(LucideIcon::Search)
-                        .label("⌘K Palette")
+                        .label(format!("{} Palette", crate::COMMANDS_KEY.1))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.command_palette
                                 .update(cx, |p, cx| p.open(window, cx));

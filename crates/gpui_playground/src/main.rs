@@ -18,7 +18,30 @@ use gpui_platform::application;
 use crate::accent::AccentPreset;
 use crate::state::{Page, PlaygroundApp};
 
-actions!(playground, [Quit, FocusSearch]);
+actions!(playground, [Quit, ToggleCommands]);
+
+const COMMANDS_KEY: (&str, &str) = if cfg!(target_os = "macos") {
+    ("cmd-k", "⌘K")
+} else {
+    ("ctrl-k", "Ctrl+K")
+};
+
+fn bind_commands(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(COMMANDS_KEY.0, ToggleCommands, None)]);
+    // The window can have no focused element at launch or after focus is cleared.
+    cx.on_action(|_: &ToggleCommands, cx| {
+        if let Some(window) = cx
+            .active_window()
+            .and_then(|w| w.downcast::<PlaygroundApp>())
+        {
+            cx.defer(move |cx| {
+                let _ = window.update(cx, |app, w, cx| {
+                    app.command_palette.update(cx, |p, cx| p.toggle(w, cx));
+                });
+            });
+        }
+    });
+}
 
 impl Render for PlaygroundApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -67,7 +90,7 @@ impl Render for PlaygroundApp {
             (Page::Selection, LucideIcon::ListFilter, Some("2")),
             (Page::LayoutNavigation, LucideIcon::LayoutDashboard, Some("9")),
             (Page::OverlaysData, LucideIcon::Layers, Some("11")),
-            (Page::Mobile, LucideIcon::Smartphone, Some("15")),
+            (Page::Mobile, LucideIcon::Smartphone, Some("25")),
         ];
         for (idx, &(page, icon, count)) in comp_items.iter().enumerate() {
             if !matches_nav(page) {
@@ -248,10 +271,6 @@ impl Render for PlaygroundApp {
             .size_full()
             .flex()
             .flex_col()
-            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
-                this.command_palette
-                    .update(cx, |palette, cx| palette.toggle(window, cx));
-            }))
             .child(
                 div().flex_1().min_h_0().w_full().child(
                     AppShell::new("pg-main-scroll")
@@ -297,9 +316,17 @@ impl Render for PlaygroundApp {
                                     h_stack()
                                         .justify_between()
                                         .child(
-                                            h_stack()
-                                                .spacing(px(6.))
-                                                .child(kbd("⌘K"))
+                                            div()
+                                                .id("open-commands")
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .cursor_pointer()
+                                                .aria_label("Commands")
+                                                .on_click(cx.listener(|app, _, w, cx| {
+                                                    app.command_palette.update(cx, |p, cx| p.open(w, cx));
+                                                }))
+                                                .child(kbd(COMMANDS_KEY.1))
                                                 .child(
                                                     div()
                                                         .text_size(px(11.5))
@@ -712,9 +739,8 @@ fn main() {
             cx.bind_keys([
                 KeyBinding::new("cmd-q", Quit, None),
                 KeyBinding::new("ctrl-q", Quit, None),
-                KeyBinding::new("cmd-k", FocusSearch, None),
-                KeyBinding::new("ctrl-k", FocusSearch, None),
             ]);
+            bind_commands(cx);
             cx.on_action(|_: &Quit, cx| cx.quit());
 
             let bounds = Bounds::centered(
@@ -766,7 +792,42 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{Focusable, TestAppContext};
+
+    #[gpui::test]
+    fn commands_open_from_launch_and_after_search_focus(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            init_components(cx);
+            bind_commands(cx);
+        });
+        let window = cx.open_window(size(px(1360.), px(880.)), |_, cx| PlaygroundApp::new(cx));
+        cx.run_until_parked();
+        window.update(cx, |_, w, _| w.activate_window()).unwrap();
+        cx.run_until_parked();
+        for focused in [false, true] {
+            if focused {
+                window
+                    .update(cx, |app, w, cx| {
+                        w.focus(&app.nav_search.read(cx).focus_handle(cx), cx);
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+            }
+            for open in [true, false] {
+                cx.simulate_keystrokes(window.into(), COMMANDS_KEY.0);
+                cx.run_until_parked();
+                window
+                    .update(cx, |app, _, cx| {
+                        assert_eq!(
+                            app.command_palette.read(cx).is_open(),
+                            open,
+                            "search focus = {focused}"
+                        );
+                    })
+                    .unwrap();
+            }
+        }
+    }
 
     #[gpui::test]
     fn every_playground_page_renders_in_light_and_dark_themes(cx: &mut TestAppContext) {

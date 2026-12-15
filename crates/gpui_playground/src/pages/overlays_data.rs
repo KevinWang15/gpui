@@ -1178,7 +1178,7 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
                                         .tooltip(|w, cx| {
                                             Tooltip::with_shortcut(
                                                 "Quick command search",
-                                                "⌘K",
+                                                crate::COMMANDS_KEY.1,
                                                 w,
                                                 cx,
                                             )
@@ -1190,7 +1190,7 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
                                                 .label("Tooltip + Kbd"),
                                         ),
                                 )
-                                .child(kbd("⌘K"))
+                                .child(kbd(crate::COMMANDS_KEY.1))
                                 .child(kbd("Esc")),
                         ),
                 ),

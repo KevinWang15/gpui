@@ -18,6 +18,16 @@ pub(super) enum Sample {
     Pager,
     Floating,
     Snack,
+    Editing,
+    Scaffold,
+    Split,
+    Tabs,
+    Accessory,
+    Collapse,
+    Gallery,
+    Multiple,
+    Loading,
+    Feedback,
 }
 
 pub(super) struct Example {
@@ -27,6 +37,8 @@ pub(super) struct Example {
     pub guide: &'static str,
     pub code: &'static str,
 }
+
+pub(super) const PATTERNS: usize = Sample::Editing as usize;
 
 pub(super) const EXAMPLES: &[Example] = &[
     Example {
@@ -120,12 +132,12 @@ pub(super) const EXAMPLES: &[Example] = &[
         sample: Sample::Reorder,
         icon: LucideIcon::ListOrdered,
         name: "Reorderable list",
-        guide: "Hold a step until it lifts. Drag it above or below another step and release to move it.",
+        guide: "Hold a step to lift it. Drag near the top or bottom edge to scroll through the list.",
         code: r#"reorderable_list("steps", px(56.), cx.listener(|app, &(from, to), _, cx| {
     let row = app.rows.remove(from);
     app.rows.insert(to, row);
     cx.notify();
-})).children(rows)"#,
+})).auto_scroll(&scroll).children(rows)"#,
     },
     Example {
         sample: Sample::Pager,
@@ -150,5 +162,94 @@ pub(super) const EXAMPLES: &[Example] = &[
         guide: "Archive the message, then try Undo before the notification expires after five seconds.",
         code: r#"snackbar("notice", ToastItem::new(id, "Archived").success().action("Undo", undo), on_dismiss)
     .duration(Duration::from_secs(5))"#,
+    },
+    Example {
+        sample: Sample::Editing,
+        icon: LucideIcon::TextCursorInput,
+        name: "Text selection",
+        guide: "Hold or double-tap a word. Drag a handle, copy a passage or edit the note.",
+        code: r#"// Reuse the editor and its existing IME, clipboard and undo support.
+text_box(&self.note).w_full()
+// Read-only text has the same touch handles.
+selectable_text(&self.article)"#,
+    },
+    Example {
+        sample: Sample::Scaffold,
+        icon: LucideIcon::PanelsTopLeft,
+        name: "Screen layout",
+        guide: "Scroll the reading list. The title and the bottom action stay in place.",
+        code: r#"mobile_scaffold("reading")
+    .top_bar(title)
+    .bottom_bar(actions)
+    .child(scrollable_body)"#,
+    },
+    Example {
+        sample: Sample::Split,
+        icon: LucideIcon::PanelLeft,
+        name: "Adaptive split",
+        guide: "Open a note, then rotate the preview or switch to a tablet to see both panes.",
+        code: r#"adaptive_split_view("notes", list, detail, self.selected.is_some(), on_back)
+    .breakpoint(px(460.))"#,
+    },
+    Example {
+        sample: Sample::Tabs,
+        icon: LucideIcon::PanelBottom,
+        name: "Bottom navigation",
+        guide: "Switch tabs and open a note. Each tab remembers where you left it.",
+        code: r#"bottom_navigation("library", self.tab, change_tab)
+    .tab("Notes", LucideIcon::Notebook, 0)
+    .tab("Shared", LucideIcon::Mail, 3)"#,
+    },
+    Example {
+        sample: Sample::Accessory,
+        icon: LucideIcon::Keyboard,
+        name: "Keyboard accessory",
+        guide: "Use the arrows above the keyboard to move between fields. Tap Done to dismiss.",
+        code: r#"keyboard_accessory("form-tools")
+    .field(&self.name.focus_handle(cx))
+    .field(&self.email.focus_handle(cx))"#,
+    },
+    Example {
+        sample: Sample::Collapse,
+        icon: LucideIcon::ChevronsUp,
+        name: "Collapsing header",
+        guide: "Scroll the notes to collapse the title. Pull back down to expand it again.",
+        code: r#"collapsible_header("notes", "Field notes")
+    .actions(search_button)
+    .children(rows)"#,
+    },
+    Example {
+        sample: Sample::Gallery,
+        icon: LucideIcon::Images,
+        name: "Gallery",
+        guide: "Swipe between prints. Double-tap to zoom, drag to pan, or pull down at normal size to close.",
+        code: r#"swipeable_gallery("prints", self.index, change_page, close)
+    .children(images)"#,
+    },
+    Example {
+        sample: Sample::Multiple,
+        icon: LucideIcon::ListChecks,
+        name: "Selection mode",
+        guide: "Hold a row to select it, then tap more rows. Use the toolbar to star them together.",
+        code: r#"selection_mode("batch", selected.len(), cancel)
+    .action(star_selected)
+// For each item in the list
+selection_row(id, active, checked, row, toggle, open)"#,
+    },
+    Example {
+        sample: Sample::Loading,
+        icon: LucideIcon::LoaderCircle,
+        name: "Loading skeleton",
+        guide: "Reload the reading list. Each placeholder reserves the space of the finished item.",
+        code: r#"// Shared GPUI skeletons also respect reduced motion.
+Skeleton::circle(px(40.))
+Skeleton::line(px(14.)).w_full()"#,
+    },
+    Example {
+        sample: Sample::Feedback,
+        icon: LucideIcon::Vibrate,
+        name: "Haptic feedback",
+        guide: "Try each cue. The preview shows the requested event. Supported phones also give tactile feedback.",
+        code: r#"window.haptic_feedback(gpui::HapticFeedback::Selection)"#,
     },
 ];

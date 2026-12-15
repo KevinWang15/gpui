@@ -30,7 +30,7 @@ cargo run -p gpui_playground -- --page=analytics --theme=dark --accent=emerald
 
 Every page combines live interactive sandboxes with:
 
-- **Mobile** — run `cargo run -p gpui_playground -- --page=mobile` to try the [15 mobile controls](crates/gpui/src/components/mobile) with a mouse or touch. Switch between phone and tablet, rotate the preview, toggle safe areas and try the keyboard in the profile form. Import the controls from `gpui::components::mobile`.
+- **Mobile** — run `cargo run -p gpui_playground -- --page=mobile` to try [25 mobile examples](crates/gpui/src/components/mobile) with a mouse or touch. **Controls** covers individual gestures and widgets. **Patterns** combines them into screens with editable text, adaptive layouts, galleries and multi-select lists. Switch between phone and tablet, rotate the preview and try the keyboard in the profile form.
 - **Props inspectors & live Rust codegen** — toggle variants, sizes, blur radii, or chart modes and copy the exact GPUI Rust snippet with one click.
 - **Top-bar theming & shader switcher** — switch among 7 brand accents, cycle all 9 GPU shader view transitions (`FX: ...`), and flip Light / System / Dark from the exact pointer click origin.
 - **Live GPUI Event Inspector** — collapsible bottom drawer streaming live component events (`Events` button) plus a `⌘K` / `Ctrl+K` `CommandPalette` for instant fuzzy navigation.

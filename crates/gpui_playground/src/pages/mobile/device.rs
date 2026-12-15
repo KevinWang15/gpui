@@ -95,6 +95,18 @@ impl Device {
             (true, true) => (644., 396.),
         };
         div()
+            .id("mobile-device")
+            // The frame is a separate touch viewport. An unclaimed drag at
+            // a page boundary must not scroll the desktop catalog behind it.
+            .custom_scroll(
+                "mobile-device",
+                |_, e| e.source == gpui::ScrollSource::Touch,
+                |e, w, _| {
+                    if e.touch_phase == TouchPhase::Ended {
+                        w.prevent_default();
+                    }
+                },
+            )
             .relative()
             .w_full()
             .max_w(px(width))

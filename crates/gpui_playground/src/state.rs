@@ -97,7 +97,9 @@ impl Page {
             Self::AiComponents => {
                 "ai ask build byok llm openai anthropic gemini ollama mcp tool agent loop markdown answer components chat assistant"
             }
-            Self::Mobile => "mobile touch gestures pull to refresh pulltorefresh phone android ios bottom sheet actions swipe pager stack navigation keyboard menu grouped list search picker wheel zoom reorder snackbar floating",
+            Self::Mobile => {
+                "mobile touch gestures pull to refresh pulltorefresh phone android ios bottom sheet actions swipe pager stack navigation keyboard menu grouped list search picker wheel zoom reorder snackbar floating selection editing scaffold adaptive split keyboard accessory navigation header gallery haptic skeleton"
+            }
             Self::NativeDesktop => {
                 "native windows desktop app builder spotlight alfred launcher floating frosted glass pane tray global hotkey shortcut recorder autostart launch login detached tooltip titlebar statusbar keyhint confirm button compact stepper status indicator activity badge bell ring spin idle unknown trend badge string list swatch popover toolbar simulated backdrop"
             }
@@ -1004,7 +1006,7 @@ impl PlaygroundApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let nav_search = cx.new(|cx| {
             InputState::new(cx)
-                .placeholder("Filter components (⌘K)...")
+                .placeholder("Filter components…")
                 .leading_icon(LucideIcon::Search)
                 .clearable(true)
                 .size(ComponentSize::Sm)
@@ -1050,7 +1052,7 @@ impl PlaygroundApp {
                         .description("Spotlight-style fuzzy command launcher with uniform_list virtualization")
                         .group("Components")
                         .icon(LucideIcon::Terminal)
-                        .badge("⌘K")
+                        .badge(crate::COMMANDS_KEY.1)
                         .keywords(["spotlight", "fuzzy", "modal"]),
                     SuggestionItem::new("gpui::components::LiquidGlass")
                         .label("LiquidGlass")

@@ -18,7 +18,9 @@ pub(super) fn render(sample: Sample, app: &PlaygroundApp, cx: &mut Cx) -> AnyEle
         }
         Sample::Swipe => inbox(app, cx).into_any_element(),
         Sample::Navigation => folders(app, cx).into_any_element(),
-        Sample::Keyboard => form(app, cx).into_any_element(),
+        Sample::Keyboard | Sample::Accessory => {
+            form(app, cx, sample == Sample::Accessory).into_any_element()
+        }
         Sample::Hold => files(app, cx).into_any_element(),
         Sample::Grouped => settings(app, cx).into_any_element(),
         Sample::Search => stations(app, cx).into_any_element(),
@@ -28,6 +30,7 @@ pub(super) fn render(sample: Sample, app: &PlaygroundApp, cx: &mut Cx) -> AnyEle
         Sample::Pager => tour(app, cx).into_any_element(),
         Sample::Floating => create(app, cx).into_any_element(),
         Sample::Snack => archive(app, cx).into_any_element(),
+        other => super::patterns::render(other, app, cx),
     }
 }
 
@@ -48,7 +51,7 @@ fn list() -> gpui::Stateful<gpui::Div> {
         .overflow_y_scroll()
         .restrict_scroll_to_axis()
 }
-fn header(title: impl Into<gpui::SharedString>, cx: &Cx) -> gpui::Div {
+pub(super) fn header(title: impl Into<gpui::SharedString>, cx: &Cx) -> gpui::Div {
     div()
         .flex_shrink_0()
         .flex()
@@ -329,11 +332,12 @@ fn folders(app: &PlaygroundApp, cx: &Cx) -> impl IntoElement {
     )
 }
 
-fn form(app: &PlaygroundApp, cx: &Cx) -> impl IntoElement {
+fn form(app: &PlaygroundApp, cx: &Cx, accessory: bool) -> impl IntoElement {
     let m = &app.mobile;
     let t = cx.theme();
+    let height = if accessory { 186. } else { 140. };
     let mut fields =
-        keyboard_avoiding_view("account").bottom_inset(px(if m.keyboard { 140. } else { 0. }));
+        keyboard_avoiding_view("account").bottom_inset(px(if m.keyboard { height } else { 0. }));
     for (name, field) in [
         "First name",
         "Last name",
@@ -391,8 +395,21 @@ fn form(app: &PlaygroundApp, cx: &Cx) -> impl IntoElement {
                     .absolute()
                     .bottom_0()
                     .w_full()
-                    .h(px(140.))
+                    .h(px(height))
                     .occlude()
+                    .when(accessory, |d| {
+                        let mut bar = keyboard_accessory("keyboard-tools").on_done(cx.listener(
+                            |a, _, w, cx| {
+                                a.mobile.keyboard = false;
+                                w.blur(cx);
+                                cx.notify();
+                            },
+                        ));
+                        for f in &m.fields {
+                            bar = bar.field(&f.focus_handle(cx));
+                        }
+                        d.child(bar)
+                    })
                     .bg(t.border)
                     .flex()
                     .flex_col()
@@ -657,40 +674,44 @@ fn map(cx: &Cx) -> impl IntoElement {
 fn steps(app: &PlaygroundApp, cx: &Cx) -> impl IntoElement {
     let t = cx.theme();
     column().child(header("Build steps", cx)).child(
-        list().p(px(12.)).child(
-            reorderable_list(
-                "steps",
-                px(56.),
-                cx.listener(|a, &(from, to): &(usize, usize), _, cx| {
-                    let step = a.mobile.steps.remove(from);
-                    a.mobile.steps.insert(to, step);
-                    a.log_event("Build steps", format!("{step} moved to {}", to + 1), cx);
-                }),
-            )
-            .children(app.mobile.steps.iter().enumerate().map(|(i, &label)| {
-                div()
-                    .h(px(56.))
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .px(px(12.))
-                    .bg(t.surface)
-                    .border_b_1()
-                    .border_color(t.border)
-                    .cursor_grab()
-                    .child(
-                        div()
-                            .text_color(t.muted_foreground)
-                            .child((i + 1).to_string()),
-                    )
-                    .child(div().flex_1().child(label))
-                    .child(
-                        Icon::new(I::GripVertical)
-                            .size(px(18.))
-                            .color(t.muted_foreground),
-                    )
-            })),
-        ),
+        list()
+            .track_scroll(&app.mobile.step_scroll)
+            .p(px(12.))
+            .child(
+                reorderable_list(
+                    "steps",
+                    px(56.),
+                    cx.listener(|a, &(from, to): &(usize, usize), _, cx| {
+                        let step = a.mobile.steps.remove(from);
+                        a.mobile.steps.insert(to, step);
+                        a.log_event("Build steps", format!("{step} moved to {}", to + 1), cx);
+                    }),
+                )
+                .auto_scroll(&app.mobile.step_scroll)
+                .children(app.mobile.steps.iter().enumerate().map(|(i, &label)| {
+                    div()
+                        .h(px(56.))
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .px(px(12.))
+                        .bg(t.surface)
+                        .border_b_1()
+                        .border_color(t.border)
+                        .cursor_grab()
+                        .child(
+                            div()
+                                .text_color(t.muted_foreground)
+                                .child((i + 1).to_string()),
+                        )
+                        .child(div().flex_1().child(label))
+                        .child(
+                            Icon::new(I::GripVertical)
+                                .size(px(18.))
+                                .color(t.muted_foreground),
+                        )
+                })),
+            ),
     )
 }
 fn tour(app: &PlaygroundApp, cx: &Cx) -> impl IntoElement {
