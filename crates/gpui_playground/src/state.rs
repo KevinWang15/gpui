@@ -97,7 +97,7 @@ impl Page {
             Self::AiComponents => {
                 "ai ask build byok llm openai anthropic gemini ollama mcp tool agent loop markdown answer components chat assistant"
             }
-            Self::Mobile => "mobile touch gestures pull to refresh pulltorefresh phone android ios",
+            Self::Mobile => "mobile touch gestures pull to refresh pulltorefresh phone android ios bottom sheet actions swipe pager stack navigation keyboard menu grouped list search picker wheel zoom reorder snackbar floating",
             Self::NativeDesktop => {
                 "native windows desktop app builder spotlight alfred launcher floating frosted glass pane tray global hotkey shortcut recorder autostart launch login detached tooltip titlebar statusbar keyhint confirm button compact stepper status indicator activity badge bell ring spin idle unknown trend badge string list swatch popover toolbar simulated backdrop"
             }
@@ -1693,7 +1693,7 @@ impl PlaygroundApp {
                 .icon(LucideIcon::Layers),
             CommandItem::new("nav-mobile", Page::Mobile.title())
                 .group("Navigation")
-                .subtitle("Pull to refresh and touch gestures")
+                .subtitle("Mobile gestures, navigation, sheets and pickers")
                 .icon(LucideIcon::Smartphone)
                 .keywords(Page::Mobile.keywords()),
             CommandItem::new("nav-icons", "Lucide Icons Gallery")
@@ -3381,7 +3381,7 @@ impl PlaygroundApp {
 
         let mut app = Self {
             page: Page::InteractiveBlur,
-            mobile: Default::default(),
+            mobile: crate::pages::mobile::MobileDemo::new(cx),
             accent: AccentPreset::Indigo,
             theme_transition_style: ThemeTransitionStyle::ChromaticWarp,
             comp_transition_style: TransitionStyle::PrismaticBlob,

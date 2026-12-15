@@ -35,7 +35,7 @@ impl Render for PlaygroundApp {
             Page::Overview => pages::overview::render(self, cx).into_any_element(),
             Page::AiComponents => pages::ai_assistant::render(self, cx).into_any_element(),
             Page::NativeDesktop => pages::native_desktop::render(self, cx).into_any_element(),
-            Page::Mobile => pages::mobile::render(self, cx).into_any_element(),
+            Page::Mobile => pages::mobile::render(self, _window, cx).into_any_element(),
             Page::InteractiveBlur => pages::interactive_blur::render(self, cx).into_any_element(),
             Page::DataTrees => pages::data_trees::render(self, cx).into_any_element(),
             Page::PickersForms => pages::pickers_forms::render(self, cx).into_any_element(),
@@ -67,7 +67,7 @@ impl Render for PlaygroundApp {
             (Page::Selection, LucideIcon::ListFilter, Some("2")),
             (Page::LayoutNavigation, LucideIcon::LayoutDashboard, Some("9")),
             (Page::OverlaysData, LucideIcon::Layers, Some("11")),
-            (Page::Mobile, LucideIcon::Smartphone, Some("1")),
+            (Page::Mobile, LucideIcon::Smartphone, Some("15")),
         ];
         for (idx, &(page, icon, count)) in comp_items.iter().enumerate() {
             if !matches_nav(page) {

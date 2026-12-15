@@ -1,180 +1,366 @@
-//! A mouse on the desktop stage drives the same touch recognizer as a phone.
-use std::time::Duration;
+//! Cross-platform samples, using GPUI's touch recognizer even on desktop.
+mod catalog;
+mod device;
+mod samples;
 
-use gpui::components::{mobile::pull_to_refresh, *};
-use gpui::icons::{Icon, LucideIcon};
-use gpui::{
-    App, Context, FontWeight, IntoElement, MouseButton, Pixels, PlatformInput, Point, TouchEvent,
-    TouchId, TouchPhase, Window, div, prelude::*, px,
-};
-
-use crate::code_box::{code_snippet, preview_stage};
+use crate::code_box::code_snippet;
 use crate::state::PlaygroundApp;
+use catalog::EXAMPLES;
+use device::Device;
+use gpui::components::{mobile::SwipeGroup, *};
+use gpui::icons::{Icon, LucideIcon};
+use gpui::{Context, Entity, FontWeight, IntoElement, Window, div, prelude::*, px};
 
-#[derive(Default)]
 pub struct MobileDemo {
-    dragging: bool,
+    device: Device,
+    current: usize,
     updates: usize,
     refreshing: bool,
+    open: bool,
+    group: SwipeGroup,
+    full_swipe: bool,
+    keyboard: bool,
+    fields: Vec<Entity<InputState>>,
+    options: [bool; 3],
+    depth: usize,
+    selected: Option<usize>,
+    interval: usize,
+    page: usize,
+    steps: Vec<&'static str>,
+    result: String,
+    created: Vec<&'static str>,
+    archived: bool,
+    notice: Option<u64>,
+    serial: u64,
 }
 
-fn refresh(app: &mut PlaygroundApp, window: &mut Window, cx: &mut Context<PlaygroundApp>) {
-    if app.mobile.refreshing {
-        return;
+impl MobileDemo {
+    pub fn new(cx: &mut Context<PlaygroundApp>) -> Self {
+        Self {
+            device: Device::default(),
+            current: 0,
+            updates: 0,
+            refreshing: false,
+            open: false,
+            group: SwipeGroup::default(),
+            full_swipe: false,
+            keyboard: false,
+            fields: [
+                "Ada",
+                "Lovelace",
+                "London",
+                "Engineering",
+                "ada@example.com",
+                "@ada",
+            ]
+            .into_iter()
+            .map(|s| cx.new(|cx| InputState::new(cx).placeholder(s).clearable(true)))
+            .collect(),
+            options: [true, false, true],
+            depth: 0,
+            selected: None,
+            interval: 4,
+            page: 0,
+            steps: vec![
+                "Check out code",
+                "Install dependencies",
+                "Run tests",
+                "Build package",
+                "Publish artifacts",
+            ],
+            result: String::new(),
+            created: Vec::new(),
+            archived: false,
+            notice: None,
+            serial: 0,
+        }
     }
-    app.mobile.refreshing = true;
-    app.log_event("PullToRefresh", "Requested an update", cx);
 
-    // Give the spinner a full second on screen, even on a slow first frame.
-    cx.on_next_frame(window, |_, _, cx| {
-        cx.spawn(async move |app, cx| {
-            cx.background_executor().timer(Duration::from_secs(1)).await;
-            let _ = app.update(cx, |app, cx| {
-                app.mobile.updates += 1;
-                app.mobile.refreshing = false;
-                app.log_event("PullToRefresh", "New activity arrived", cx);
-            });
-        })
-        .detach();
-    });
+    fn select(&mut self, index: usize) {
+        self.current = index;
+        self.open = false;
+        self.keyboard = false;
+        self.notice = None;
+        self.result.clear();
+    }
 }
 
-// Defer until mouse dispatch has finished. GPUI also synthesizes mouse clicks
-// for taps, so only start a simulated touch from a real mouse press.
-fn touch(phase: TouchPhase, position: Point<Pixels>, window: &Window, cx: &mut App) {
-    window.defer(cx, move |window, cx| {
-        window.dispatch_event(
-            PlatformInput::Touch(TouchEvent {
-                id: TouchId(1),
-                phase,
-                position,
-                ..Default::default()
-            }),
-            cx,
-        );
-    });
-}
-
-pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl IntoElement {
-    let theme = cx.theme();
-    let busy = app.mobile.refreshing;
-    let list = div()
-        .id("mobile-feed")
-        .text_color(theme.foreground)
-        .size_full()
-        .overflow_y_scroll()
-        .children((1..=12).rev().map(|index| {
-            let number = index + app.mobile.updates;
+pub fn render(
+    app: &PlaygroundApp,
+    window: &Window,
+    cx: &mut Context<PlaygroundApp>,
+) -> impl IntoElement {
+    let t = cx.theme();
+    let demo = &app.mobile;
+    let device = &demo.device;
+    let narrow = window.viewport_size().width < px(1000.);
+    let current = &EXAMPLES[demo.current];
+    let hover = t.primary_soft;
+    let catalog = div()
+        .id("mobile-examples")
+        .flex_shrink_0()
+        .p(px(6.))
+        .rounded(px(14.))
+        .border_1()
+        .border_color(t.border)
+        .bg(t.surface)
+        .when(!narrow, |d| d.w(px(203.)))
+        .when(narrow, |d| d.w_full().h(px(120.)).overflow_y_scroll())
+        .children(EXAMPLES.iter().enumerate().map(|(i, item)| {
+            let active = i == demo.current;
             div()
+                .id(("example", i))
                 .flex()
                 .items_center()
-                .h(px(58.))
-                .px(px(16.))
-                .gap(px(12.))
-                .border_b_1()
-                .border_color(theme.border)
-                .child(
-                    Icon::new(LucideIcon::GitCommitHorizontal)
-                        .size(px(20.))
-                        .color(theme.muted_foreground),
-                )
-                .child(div().flex_1().child(format!("Build #{number}")))
-                .child(if index == 12 && app.mobile.updates > 0 {
-                    "Just now".into()
-                } else {
-                    format!("{}m ago", 13 - index)
+                .gap(px(10.))
+                .px(px(10.))
+                .h(px(36.))
+                .text_size(px(13.5))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover))
+                .when(active, |d| {
+                    d.bg(t.primary_soft)
+                        .text_color(t.primary)
+                        .font_weight(FontWeight::SEMIBOLD)
                 })
+                .child(Icon::new(item.icon).size(px(16.)).color(if active {
+                    t.primary
+                } else {
+                    t.muted_foreground
+                }))
+                .child(item.name)
+                .on_click(cx.listener(move |app, _, _, cx| {
+                    app.mobile.select(i);
+                    cx.notify();
+                }))
         }));
-
-    let phone = div()
+    let controls = div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .child(
+            button("phone-size")
+                .ghost()
+                .selected(!device.tablet)
+                .leading_icon(LucideIcon::Smartphone)
+                .label("Phone")
+                .on_click(cx.listener(|a, _, _, cx| {
+                    a.mobile.device.tablet = false;
+                    cx.notify();
+                })),
+        )
+        .child(
+            button("tablet-size")
+                .ghost()
+                .selected(device.tablet)
+                .leading_icon(LucideIcon::Tablet)
+                .label("Tablet")
+                .on_click(cx.listener(|a, _, _, cx| {
+                    a.mobile.device.tablet = true;
+                    cx.notify();
+                })),
+        )
+        .child(
+            Button::icon("rotate", LucideIcon::RotateCw)
+                .outline()
+                .tooltip_text("Rotate device")
+                .on_click(cx.listener(|a, _, _, cx| {
+                    a.mobile.device.rotated ^= true;
+                    cx.notify();
+                })),
+        )
+        .child(
+            Button::icon("insets", LucideIcon::ScanLine)
+                .outline()
+                .selected(device.safe)
+                .tooltip_text("Toggle safe areas")
+                .on_click(cx.listener(|a, _, _, cx| {
+                    a.mobile.device.safe ^= true;
+                    cx.notify();
+                })),
+        );
+    let stage = div()
+        .flex_1()
+        .min_w_0()
         .flex()
         .flex_col()
-        .w_full()
-        .max_w(px(356.))
-        .h(px(396.))
-        .bg(theme.surface)
-        .border_1()
-        .border_color(theme.border)
-        .rounded(px(20.))
-        .overflow_hidden()
+        .gap(px(10.))
         .child(
             div()
                 .flex()
-                .items_center()
-                .justify_between()
-                .p(px(14.))
-                .border_b_1()
-                .border_color(theme.border)
+                .flex_col()
+                .gap(px(3.))
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Recent builds"),
+                        .text_size(px(18.))
+                        .child(current.name),
                 )
                 .child(
-                    button("refresh-builds")
-                        .label("Refresh")
-                        .leading_icon(LucideIcon::RefreshCw)
-                        .outline()
-                        .loading(busy)
-                        .on_click(cx.listener(|app, _, window, cx| refresh(app, window, cx))),
+                    div()
+                        .text_size(px(14.))
+                        .text_color(t.muted_foreground)
+                        .child(current.guide),
                 ),
         )
         .child(
             div()
-                .flex_1()
-                .min_h_0()
-                .cursor_grab()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|app, e: &gpui::MouseDownEvent, window, cx| {
-                        if !window.last_input_was_touch() {
-                            app.mobile.dragging = true;
-                            touch(TouchPhase::Started, e.position, window, cx);
-                        }
-                    }),
-                )
-                .on_mouse_move(cx.listener(|app, e: &gpui::MouseMoveEvent, window, cx| {
-                    if app.mobile.dragging {
-                        touch(TouchPhase::Moved, e.position, window, cx);
-                    }
-                }))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|app, e: &gpui::MouseUpEvent, window, cx| {
-                        if std::mem::take(&mut app.mobile.dragging) {
-                            touch(TouchPhase::Ended, e.position, window, cx);
-                        }
-                    }),
-                )
-                .on_mouse_up_out(
-                    MouseButton::Left,
-                    cx.listener(|app, e: &gpui::MouseUpEvent, window, cx| {
-                        if std::mem::take(&mut app.mobile.dragging) {
-                            touch(TouchPhase::Cancelled, e.position, window, cx);
-                        }
-                    }),
-                )
-                .child(
-                    pull_to_refresh(
-                        "feed",
-                        busy,
-                        cx.listener(|app, _, window, cx| refresh(app, window, cx)),
-                    )
-                    .size_full()
-                    .text_color(theme.primary)
-                    .child(list),
-                ),
+                .w_full()
+                .min_h(px(504.))
+                .flex()
+                .justify_center()
+                .items_center()
+                .py(px(10.))
+                .px(px(8.))
+                .rounded(px(16.))
+                .bg(t.primary.opacity(0.055))
+                .border_1()
+                .border_color(t.border)
+                .child(device.frame(samples::render(current.sample, app, cx), cx)),
         );
+    v_stack()
+        .spacing(px(16.))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .text_size(px(23.))
+                        .child("Mobile"),
+                )
+                .child(controls),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_start()
+                .gap(px(20.))
+                .when(narrow, |d| d.flex_col())
+                .child(catalog)
+                .child(stage.when(narrow, |d| d.flex_none().w_full())),
+        )
+        .child(code_snippet(
+            ("mobile-code", demo.current),
+            current.name,
+            format!("use gpui::components::mobile::*;\n\n{}", current.code),
+            cx.listener(|app, _, _, cx| app.log_event("Mobile", "Copied example", cx)),
+            cx,
+        ))
+}
 
-    v_stack().spacing(px(16.))
-        .child(page_header("Mobile").description("Touch controls for phones and tablets. Use a mouse to try the gestures here."))
-        .child(card()
-            .child(card_header().child(card_title("Pull to refresh"))
-                .child(card_description("Drag down from the top of the list. Release when the arrow turns up to add a build, or drag back to cancel.")))
-            .child(card_content().child(preview_stage(phone, cx))))
-        .child(code_snippet("mobile-code", "PullToRefresh", r#"use gpui::components::mobile::pull_to_refresh;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Page;
+    use gpui::{
+        MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, TestAppContext, point,
+        size,
+    };
 
-pull_to_refresh("feed", self.refreshing, cx.listener(|view, _, _, cx| view.refresh(cx)))
-    .flex_1().min_h_0()
-    .child(list)"#.into(), cx.listener(|app, _, _, cx| app.log_event("Mobile", "Copied example", cx)), cx))
+    #[gpui::test]
+    fn catalog_renders_on_phone_and_rotated_tablet(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            init_components(cx);
+            cx.set_reduce_motion(true);
+        });
+        let window = cx.open_window(size(px(1320.), px(900.)), |_, cx| PlaygroundApp::new(cx));
+        for tablet in [false, true] {
+            for (i, example) in EXAMPLES.iter().enumerate() {
+                window
+                    .update(cx, |app, _, cx| {
+                        app.page = Page::Mobile;
+                        let demo = &mut app.mobile;
+                        demo.select(i);
+                        demo.device.tablet = tablet;
+                        demo.device.rotated = tablet;
+                        demo.open = true;
+                        demo.notice = Some(1);
+                        demo.keyboard = true;
+                        assert!(!example.code.is_empty());
+                        cx.notify();
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+            }
+        }
+    }
+
+    #[derive(Default)]
+    struct TestPhone {
+        device: Device,
+        page: usize,
+        taps: usize,
+    }
+    impl Render for TestPhone {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.device.frame(
+                mobile::swipe_pager(
+                    "pager",
+                    self.page,
+                    cx.listener(|s, i: &usize, _, cx| {
+                        s.page = *i;
+                        cx.notify();
+                    }),
+                )
+                .children((0usize..2).map(|i| {
+                    div()
+                        .id(("page-button", i))
+                        .size_full()
+                        .on_click(cx.listener(|s, _, _, _| s.taps += 1))
+                })),
+                cx,
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn mouse_drag_routes_to_child_and_click_is_delivered_once(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            init_components(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (phone, cx) = cx.add_window_view(|_, _| TestPhone::default());
+        cx.run_until_parked();
+        cx.update(|w, _| w.refresh());
+        cx.run_until_parked();
+        let start = point(px(287.), px(140.));
+        let end = point(px(37.), px(140.));
+        let press = |position| MouseDownEvent {
+            position,
+            button: MouseButton::Left,
+            ..Default::default()
+        };
+        let release = |position| MouseUpEvent {
+            position,
+            button: MouseButton::Left,
+            ..Default::default()
+        };
+        cx.simulate_event(press(start));
+        cx.simulate_event(MouseMoveEvent {
+            position: start,
+            ..Default::default()
+        });
+        cx.simulate_event(MouseMoveEvent {
+            position: end,
+            pressed_button: Some(MouseButton::Left),
+            ..Default::default()
+        });
+        cx.simulate_event(release(end));
+        cx.simulate_event(press(start));
+        cx.simulate_event(release(start));
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            let phone = phone.read(cx);
+            assert_eq!(phone.page, 1);
+            assert_eq!(phone.taps, 1);
+        });
+    }
 }

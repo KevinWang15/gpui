@@ -72,7 +72,7 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
             Page::Mobile,
             LucideIcon::Smartphone,
             "Mobile",
-            "Pull down to refresh a scrollable list with touch or a mouse.",
+            "Try 15 mobile controls, including sheets, swipe actions, pickers and interactive navigation.",
         ),
         (
             Page::LucideIcons,
