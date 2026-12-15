@@ -1440,6 +1440,17 @@ pub enum TextInputStateChange {
     ContentChanged,
 }
 
+/// Tactile cues for direct manipulation. The host respects system preferences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HapticFeedback {
+    /// A picker or dragged item crossed into another slot.
+    Selection,
+    /// A drag reached its activation threshold.
+    Impact,
+    /// A hold has been recognized.
+    LongPress,
+}
+
 #[expect(missing_docs)]
 pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn bounds(&self) -> Bounds<Pixels>;
@@ -1721,6 +1732,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     /// Requests that the soft keyboard be shown.
     fn show_soft_keyboard(&self) {}
+
+    /// Request a tactile cue, if supported by this platform.
+    fn haptic_feedback(&self, _feedback: HapticFeedback) {}
 
     /// Requests that the soft keyboard be hidden.
     fn hide_soft_keyboard(&self) {}

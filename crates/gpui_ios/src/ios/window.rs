@@ -1032,6 +1032,20 @@ impl PlatformWindow for IosWindow {
         self.insets_changed_callback.set(callback);
     }
 
+    fn haptic_feedback(&self, feedback: gpui::HapticFeedback) {
+        use gpui::HapticFeedback;
+        use objc2_ui_kit::{UIImpactFeedbackGenerator, UISelectionFeedbackGenerator};
+        let Some(mtm) = main_thread_marker() else {
+            return;
+        };
+        match feedback {
+            HapticFeedback::Selection => UISelectionFeedbackGenerator::new(mtm).selectionChanged(),
+            HapticFeedback::Impact | HapticFeedback::LongPress => {
+                UIImpactFeedbackGenerator::new(mtm).impactOccurred();
+            }
+        }
+    }
+
     fn show_soft_keyboard(&self) {
         self.show_keyboard();
     }

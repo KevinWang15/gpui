@@ -686,14 +686,15 @@ impl TouchGestureRecognizer {
         }
     }
 
-    pub(crate) fn handle_event(
+    #[cfg(test)]
+    fn handle_event(
         &mut self,
         event: &TouchEvent,
     ) -> SmallVec<[RecognizedTouchGesture; 2]> {
         self.handle_event_at(event, Instant::now())
     }
 
-    fn handle_event_at(
+    pub(crate) fn handle_event_at(
         &mut self,
         event: &TouchEvent,
         now: Instant,
@@ -776,6 +777,9 @@ impl TouchGestureRecognizer {
                     touch.last_position = event.position;
                     let accumulated = event.position - touch.start_position;
                     if accumulated.magnitude() > f64::from(self.tuning.touch_slop) {
+                        // A pan breaks the tap sequence even when the next tap
+                        // is near the same point within the multi-tap interval.
+                        self.last_tap = None;
                         // Carry the full movement so far into the first scroll
                         // step: the content catches up to the finger instead
                         // of losing the slop distance.
@@ -1022,7 +1026,7 @@ impl TouchGestureRecognizer {
         recognized
     }
 
-    pub(crate) fn pending_long_press(&self) -> Option<(TouchId, Duration)> {
+    pub(crate) fn pending_long_press(&self) -> Option<(TouchId, Instant)> {
         let TouchGestureState::Pending {
             touch,
             deadline,
@@ -1032,7 +1036,7 @@ impl TouchGestureRecognizer {
         else {
             return None;
         };
-        Some((touch.id, deadline.saturating_duration_since(Instant::now())))
+        Some((touch.id, *deadline))
     }
 
     pub(crate) fn offer_long_press(&mut self, id: TouchId) -> Option<RecognizedTouchGesture> {
@@ -1059,6 +1063,7 @@ impl TouchGestureRecognizer {
         if !claimed {
             return;
         }
+        self.last_tap = None;
         let state = mem::replace(&mut self.state, TouchGestureState::Idle);
         self.state = match state {
             TouchGestureState::Pending {
@@ -1094,6 +1099,7 @@ impl TouchGestureRecognizer {
         if !claimed {
             return;
         }
+        self.last_tap = None;
         let state = mem::replace(&mut self.state, TouchGestureState::Idle);
         self.state = match state {
             TouchGestureState::Pending {
@@ -1116,11 +1122,7 @@ impl TouchGestureRecognizer {
     /// Advances post-fling momentum by one frame, returning the scroll step
     /// to dispatch, or `None` when no momentum is in progress. The final step
     /// carries [`TouchPhase::Ended`] to close the synthetic scroll stream.
-    pub(crate) fn tick_momentum(&mut self) -> Option<RecognizedTouchGesture> {
-        self.tick_momentum_at(Instant::now())
-    }
-
-    fn tick_momentum_at(&mut self, now: Instant) -> Option<RecognizedTouchGesture> {
+    pub(crate) fn tick_momentum_at(&mut self, now: Instant) -> Option<RecognizedTouchGesture> {
         let momentum = self.momentum.as_mut()?;
         let elapsed = now.duration_since(momentum.started_at);
         let distance = self

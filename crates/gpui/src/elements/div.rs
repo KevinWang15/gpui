@@ -1148,7 +1148,16 @@ pub trait InteractiveElement: Sized {
         can_scroll: impl Fn(Point<Pixels>, &ScrollEvent) -> bool + 'static,
         listener: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.interactivity().custom_scroll(key, can_scroll, listener);
+        self.interactivity()
+            .custom_scroll(key, can_scroll, listener);
+        self
+    }
+
+    /// Let a custom touch gesture (for example Back at a screen edge) take
+    /// precedence over a descendant when both accept the initial movement.
+    /// Nested priority regions still prefer the innermost accepting region.
+    fn prioritize_touch_scroll(mut self) -> Self {
+        self.interactivity().prioritize_touch_scroll = true;
         self
     }
 
@@ -2311,6 +2320,8 @@ pub struct Interactivity {
     pub(crate) tracked_scroll_handle: Option<ScrollHandle>,
     pub(crate) scroll_anchor: Option<ScrollAnchor>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
+    /// Give this region first refusal on touch gestures inside nested scrollers.
+    pub(crate) prioritize_touch_scroll: bool,
     /// A scroll container that scrolls itself: its key and `can_scroll`.
     pub(crate) custom_scroll: Option<(usize, crate::window::ScrollPredicate)>,
     pub(crate) ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
@@ -2587,26 +2598,43 @@ impl Interactivity {
                                 match (self.scroll_offset.clone(), hitbox.clone()) {
                                     (None, Some(container)) if self.custom_scroll.is_some() => {
                                         let (key, can_scroll) = self.custom_scroll.clone().unwrap();
-                                        window.with_scroll_container(&container, key, move |d, e| can_scroll(d, e), |window| {
-                                            f(&style, scroll_offset, hitbox, window, cx)
-                                        })
+                                        window.with_scroll_region(
+                                            &container,
+                                            key,
+                                            self.prioritize_touch_scroll,
+                                            can_scroll,
+                                            |window| f(&style, scroll_offset, hitbox, window, cx),
+                                        )
                                     }
                                     (Some(offset), Some(container)) => {
                                         let key = Rc::as_ptr(&offset) as usize;
                                         let overflow = style.overflow;
                                         let restrict = style.restrict_scroll_to_axis;
                                         let concurrent = style.allow_concurrent_scroll;
-                                        let can_scroll = move |delta: Point<Pixels>, _: &ScrollEvent| {
-                                            let d = scroll_axes_delta(delta, overflow, restrict, concurrent);
-                                            let now = *offset.borrow();
-                                            let clamp = |p: Point<Pixels>| {
-                                                point(p.x.clamp(-scroll_max.x, px(0.)), p.y.clamp(-scroll_max.y, px(0.)))
+                                        let can_scroll =
+                                            move |delta: Point<Pixels>, event: &ScrollEvent| {
+                                                // Wheel input can drive a horizontal strip. Fingers
+                                                // should stay on their own axis in nested scroll views.
+                                                let restrict = restrict
+                                                    || event.source == crate::ScrollSource::Touch;
+                                                let d = scroll_axes_delta(
+                                                    delta, overflow, restrict, concurrent,
+                                                );
+                                                let now = *offset.borrow();
+                                                let clamp = |p: Point<Pixels>| {
+                                                    point(
+                                                        p.x.clamp(-scroll_max.x, px(0.)),
+                                                        p.y.clamp(-scroll_max.y, px(0.)),
+                                                    )
+                                                };
+                                                clamp(now + d) != clamp(now)
                                             };
-                                            clamp(now + d) != clamp(now)
-                                        };
-                                        window.with_scroll_container(&container, key, can_scroll, |window| {
-                                            f(&style, scroll_offset, hitbox, window, cx)
-                                        })
+                                        window.with_scroll_container(
+                                            &container,
+                                            key,
+                                            can_scroll,
+                                            |window| f(&style, scroll_offset, hitbox, window, cx),
+                                        )
                                     }
                                     _ => f(&style, scroll_offset, hitbox, window, cx),
                                 }
@@ -3689,8 +3717,15 @@ impl Interactivity {
                             .filter(&mut delta, event.touch_phase);
                     }
 
-                    let Point { x: delta_x, y: delta_y } =
-                        scroll_axes_delta(delta, overflow, restrict_scroll_to_axis, allow_concurrent_scroll);
+                    let Point {
+                        x: delta_x,
+                        y: delta_y,
+                    } = scroll_axes_delta(
+                        delta,
+                        overflow,
+                        restrict_scroll_to_axis || event.source == crate::ScrollSource::Touch,
+                        allow_concurrent_scroll,
+                    );
                     let old_clamped = point(
                         old_scroll_offset.x.clamp(-scroll_max.x, px(0.)),
                         old_scroll_offset.y.clamp(-scroll_max.y, px(0.)),

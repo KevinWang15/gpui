@@ -1108,6 +1108,7 @@ pub(crate) struct ScrollContainer {
     pub(crate) key: usize,
     /// Whether it can still move for this pixel delta.
     pub(crate) can_scroll: ScrollPredicate,
+    priority: bool,
 }
 
 /// A scroll gesture latched to one container.
@@ -1379,6 +1380,7 @@ pub struct Window {
     scroll_target: Option<HitboxId>,
     /// The scroll gesture in progress and the container it's latched to.
     scroll_latch: Option<ScrollLatch>,
+    haptic_handler: Option<Box<dyn Fn(crate::HapticFeedback)>>,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -2577,6 +2579,7 @@ impl Window {
             scroll_parents: Vec::new(),
             scroll_target: None,
             scroll_latch: None,
+            haptic_handler: None,
             modifiers,
             capslock,
             scale_factor,
@@ -4180,6 +4183,21 @@ impl Window {
         visible.size.width = visible.size.width.max(Pixels::ZERO);
         visible.size.height = visible.size.height.max(Pixels::ZERO);
         visible
+    }
+
+    /// Use a host-provided feedback implementation, e.g. for an embedded Android view.
+    /// A host can also install an empty handler to silence feedback.
+    pub fn set_haptic_handler(&mut self, handler: impl Fn(crate::HapticFeedback) + 'static) {
+        self.haptic_handler = Some(Box::new(handler));
+    }
+
+    /// Request a haptic cue. This has no effect on unsupported platforms.
+    pub fn haptic_feedback(&self, feedback: crate::HapticFeedback) {
+        if let Some(handler) = &self.haptic_handler {
+            handler(feedback);
+        } else {
+            self.platform_window.haptic_feedback(feedback);
+        }
     }
 
     /// Requests the virtual keyboard for the currently focused text input.
@@ -6943,11 +6961,23 @@ impl Window {
         can_scroll: impl Fn(Point<Pixels>, &crate::ScrollEvent) -> bool + 'static,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
+        self.with_scroll_region(hitbox, key, false, Rc::new(can_scroll), f)
+    }
+
+    pub(crate) fn with_scroll_region<R>(
+        &mut self,
+        hitbox: &Hitbox,
+        key: usize,
+        priority: bool,
+        can_scroll: ScrollPredicate,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
         self.invalidator.debug_assert_prepaint();
         self.next_frame.scroll_containers.push(ScrollContainer {
             hitbox: hitbox.id,
             key,
-            can_scroll: Rc::new(can_scroll),
+            priority,
+            can_scroll,
         });
         self.scroll_parents.push(hitbox.id);
         let result = f(self);
@@ -6973,12 +7003,15 @@ impl Window {
                 && event.touch_phase != crate::TouchPhase::Started
                 && (event.source == crate::ScrollSource::Touch
                     || (idle < SCROLL_LATCH_IDLE && !(moved && idle >= SCROLL_LATCH_MOVE_DELAY)));
-            if continues
-                && let Some(container) = frame.scroll_containers.iter().find(|c| c.key == latch.key)
-            {
-                latch.last_event = now;
-                latch.position = event.position;
-                return Some(container.hitbox);
+            if continues {
+                // Removing a touch owner must not transfer the remaining drag
+                // (or its momentum) to the control that replaced it.
+                let region = frame.scroll_containers.iter().find(|c| c.key == latch.key);
+                if region.is_some() || latch.source == crate::ScrollSource::Touch {
+                    latch.last_event = now;
+                    latch.position = event.position;
+                    return region.map(|r| r.hitbox);
+                }
             }
             self.scroll_latch = None;
         }
@@ -6995,23 +7028,32 @@ impl Window {
         }
         for start in starts {
             let mut current = start;
+            let mut target = None;
+            let touch = event.source == crate::ScrollSource::Touch;
             while let Some(id) = current {
                 if let Some(container) = frame.scroll_containers.iter().find(|c| c.hitbox == id)
+                    && (target.is_none() || container.priority)
                     && (container.can_scroll)(delta, event)
                 {
-                    self.scroll_latch = Some(ScrollLatch {
-                        key: container.key,
-                        source: event.source,
-                        last_event: now,
-                        position: event.position,
-                    });
-                    return Some(id);
+                    target = Some(container);
+                    if !touch || container.priority {
+                        break;
+                    }
                 }
                 current = frame
                     .hitboxes
                     .iter()
                     .find(|h| h.id == id)
                     .and_then(|h| h.scroll_parent);
+            }
+            if let Some(region) = target {
+                self.scroll_latch = Some(ScrollLatch {
+                    key: region.key,
+                    source: event.source,
+                    last_event: now,
+                    position: event.position,
+                });
+                return Some(region.hitbox);
             }
         }
         None
@@ -7567,7 +7609,9 @@ impl Window {
                 return;
             }
         }
-        let recognized_gestures = self.touch_gestures.handle_event(&event);
+        let recognized_gestures = self
+            .touch_gestures
+            .handle_event_at(&event, cx.background_executor().now());
         if event.phase == crate::TouchPhase::Started
             && let Some(touch_drag) = self.touch_gestures.offer_touch_drag(event.id)
         {
@@ -7665,9 +7709,10 @@ impl Window {
 
     fn schedule_long_press_timer(&mut self, cx: &mut App) {
         self.long_press_timer.take();
-        let Some((touch_id, duration)) = self.touch_gestures.pending_long_press() else {
+        let Some((touch_id, deadline)) = self.touch_gestures.pending_long_press() else {
             return;
         };
+        let duration = deadline.saturating_duration_since(cx.background_executor().now());
         self.long_press_timer = Some(self.spawn(cx, async move |cx| {
             cx.background_executor.timer(duration).await;
             cx.update(move |window, cx| {
@@ -7688,7 +7733,8 @@ impl Window {
 
     fn schedule_touch_momentum_tick(&mut self) {
         self.on_next_frame(|window, cx| {
-            if let Some(gesture) = window.touch_gestures.tick_momentum() {
+            let now = cx.background_executor().now();
+            if let Some(gesture) = window.touch_gestures.tick_momentum_at(now) {
                 window.dispatch_recognized_touch_gesture(gesture, cx);
             }
             if window.touch_gestures.has_momentum() {
