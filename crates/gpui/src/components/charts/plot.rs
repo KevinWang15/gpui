@@ -23,7 +23,7 @@ use super::core::{
     nice_ticks_range, paint_brush_band, paint_chart_marker, paint_chart_text, paint_y_gridlines,
     push_curve_points, render_brush_pill, render_chart_tooltip,
 };
-use super::layers::{LineData, LineLayer, PlotLayer, ReferenceAxis, StackedBarLayer};
+use super::layers::{LineLayer, PlotLayer, ReferenceAxis, StackedBarLayer};
 use crate::components::theme::{ActiveTheme, Theme};
 
 const DEFAULT_PLOT_MARGINS: ChartMargins = ChartMargins {
@@ -284,6 +284,8 @@ enum CachedLayerPaths {
         areas: Vec<Path>,
         casings: Vec<Path>,
         strokes: Vec<Path>,
+        markers: Vec<(f32, f32)>,
+        marker_radius: f32,
     },
     ReferenceLine(Option<Path>),
 }
@@ -497,10 +499,11 @@ fn build_line_layer_paths(
     let mut areas = Vec::new();
     let mut casings = Vec::new();
     let mut strokes = Vec::with_capacity(raw_runs.len());
-
-    let single_half_span = match x_scale {
-        ResolvedXScale::Category(band) => (band.bandwidth() * 0.62).max(8.0),
-        ResolvedXScale::Continuous(_) => 10.0,
+    let mut markers = Vec::new();
+    let marker_radius = if is_dashed {
+        2.25
+    } else {
+        (width * 1.25).clamp(2.25, 3.0)
     };
 
     for run in &raw_runs {
@@ -508,23 +511,35 @@ fn build_line_layer_paths(
             continue;
         }
         let mapped: Vec<(f32, f32)> = if run.len() == 1 {
-            // Isolated single-point bucket (including 1-day ranges): paint a crisp horizontal
-            // reference segment across the column so comparison baselines stay clearly legible.
-            if matches!(line.data, LineData::Buckets(_))
-                || matches!(x_scale, ResolvedXScale::Category(_))
-            {
-                let (x, y) = run[0];
-                let cx = x_scale.map_x(x);
-                let cy = y_scale.map(y);
-                let x0 = (cx - single_half_span).max(plot.left);
-                let x1 = (cx + single_half_span).min(plot.right);
-                if x1 > x0 + 0.5 {
-                    vec![(x0, cy), (x1, cy)]
-                } else {
+            let (x, y) = run[0];
+            let cx = x_scale.map_x(x);
+            let cy = y_scale.map(y);
+            // Render a horizontal reference cap strictly inside the bucket for single-category
+            // charts and wide-column dashed comparison overlays; use crisp point markers for
+            // isolated samples on multi-bucket solid lines, dense grids, and continuous axes
+            // so a lone bucket never smears across neighboring empty buckets.
+            match x_scale {
+                ResolvedXScale::Category(band)
+                    if band.count == 1 || (is_dashed && band.step() >= 24.0) =>
+                {
+                    let half_span = if band.count == 1 {
+                        (band.bandwidth() * 0.55).max(8.0)
+                    } else {
+                        (band.bandwidth() * 0.52).min(band.step() * 0.44)
+                    };
+                    let x0 = (cx - half_span).max(plot.left);
+                    let x1 = (cx + half_span).min(plot.right);
+                    if x1 > x0 + 0.5 {
+                        vec![(x0, cy), (x1, cy)]
+                    } else {
+                        markers.push((cx, cy));
+                        continue;
+                    }
+                }
+                _ => {
+                    markers.push((cx, cy));
                     continue;
                 }
-            } else {
-                continue;
             }
         } else {
             let decimated = decimate_monotonic_points(run, max_buckets);
@@ -577,6 +592,8 @@ fn build_line_layer_paths(
         areas,
         casings,
         strokes,
+        markers,
+        marker_radius,
     }
 }
 
@@ -1264,6 +1281,8 @@ impl RenderOnce for CartesianPlot {
                                 areas,
                                 casings,
                                 strokes,
+                                markers,
+                                marker_radius,
                             })) = cached.and_then(|g| g.by_layer.get(idx))
                             {
                                 for path in areas {
@@ -1281,6 +1300,16 @@ impl RenderOnce for CartesianPlot {
                                 }
                                 for path in strokes {
                                     window.paint_path(path.clone(), *color);
+                                }
+                                for &(mx, my) in markers {
+                                    paint_chart_marker(
+                                        mx,
+                                        my,
+                                        *marker_radius,
+                                        *color,
+                                        surface_bg,
+                                        window,
+                                    );
                                 }
                             }
                         }
@@ -1943,5 +1972,65 @@ mod tests {
             Some(CachedLayerPaths::ReferenceLine(Some(_))) => {}
             _ => panic!("expected cached reference line path"),
         }
+    }
+
+    #[test]
+    fn build_plot_geometry_renders_point_markers_for_isolated_dense_and_solid_buckets() {
+        let plot = PlotRect {
+            left: 54.0,
+            right: 754.0,
+            top: 12.0,
+            bottom: 212.0,
+        };
+        // 144 buckets across 700 px -> ~4.86 px/step (dense 10-min 24h plot).
+        let x_domain = ResolvedXDomain::Category {
+            count: 144,
+            padding_inner: DEFAULT_BAND_PADDING_INNER,
+        };
+        let y_scale = LinearScale::new(0.0, 1.0, plot.bottom, plot.top);
+
+        let mut prev = vec![None; 144];
+        prev[0] = Some(0.95);
+        prev[1] = Some(0.99);
+        prev[138] = Some(0.0); // isolated bucket after a 21h gap
+
+        let mut model = vec![None; 144];
+        model[140] = Some(1.0); // single isolated solid bucket
+
+        let layers = vec![
+            PlotLayer::from(LineLayer::from_buckets("Previous 24 hours", prev).dashed()),
+            PlotLayer::from(LineLayer::from_buckets("DeepSeek", model)),
+        ];
+        let geom = build_plot_geometry(2, &layers, x_domain, y_scale, plot);
+
+        match &geom.by_layer[0] {
+            Some(CachedLayerPaths::Line { strokes, markers, .. }) => {
+                assert_eq!(strokes.len(), 1, "only contiguous run [0..=1] should be stroked");
+                assert_eq!(markers.len(), 1, "isolated dense dashed bucket should render as a marker");
+            }
+            _ => panic!("expected cached dashed line paths"),
+        }
+        match &geom.by_layer[1] {
+            Some(CachedLayerPaths::Line { strokes, markers, .. }) => {
+                assert_eq!(strokes.len(), 0);
+                assert_eq!(markers.len(), 1, "isolated solid bucket should render as a marker");
+            }
+            _ => panic!("expected cached solid line paths"),
+        }
+
+        // Hovering inside the empty gap must return None (no fabricated interpolated tooltip).
+        let theme = Theme::dark();
+        let palette = ChartPalette::from_theme(&theme);
+        let x_axis = XAxis::category((0..144).map(|i| format!("{i}")));
+        let colors = resolve_layer_colors(&layers, &palette, &theme);
+        assert!(
+            build_tooltip_data(PlotHover::Category(80), &x_axis, &layers, &colors, &ChartValueFormat::Percent)
+                .is_none(),
+            "empty gap bucket must produce no tooltip rows"
+        );
+        let hit = build_tooltip_data(PlotHover::Category(138), &x_axis, &layers, &colors, &ChartValueFormat::Percent)
+            .expect("isolated bucket must still be hoverable");
+        assert_eq!(hit.rows.len(), 1);
+        assert_eq!(hit.rows[0].label.as_ref(), "Previous 24 hours");
     }
 }

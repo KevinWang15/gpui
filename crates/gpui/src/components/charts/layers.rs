@@ -394,6 +394,12 @@ fn sample_points(points: &[(f64, f64)], target_x: f64) -> Option<f64> {
     }
     let (x0, y0) = points[idx - 1];
     let (x1, y1) = points[idx];
+    if (x1 - target_x).abs() < 1e-9 && y1.is_finite() {
+        return Some(y1);
+    }
+    if (x0 - target_x).abs() < 1e-9 && y0.is_finite() {
+        return Some(y0);
+    }
     if !y0.is_finite() || !y1.is_finite() {
         return None;
     }
@@ -709,6 +715,35 @@ mod tests {
         assert_eq!(runs.len(), 2);
         assert_eq!(runs[0], vec![(0.0, 10.0), (1.0, 30.0)]);
         assert_eq!(runs[1], vec![(3.0, 25.0)]);
+    }
+
+    #[test]
+    fn line_layer_points_preserve_nan_gaps_and_exact_isolated_samples() {
+        let layer = LineLayer::new(
+            "Sparse",
+            vec![
+                (0.0, 10.0),
+                (1.0, f64::NAN),
+                (2.0, 42.0),
+                (3.0, f64::NAN),
+                (4.0, 80.0),
+                (5.0, 90.0),
+            ],
+        );
+
+        assert_eq!(layer.sample_at(0.0), Some(10.0));
+        assert_eq!(layer.sample_at(0.5), None);
+        assert_eq!(layer.sample_at(1.0), None);
+        assert_eq!(layer.sample_at(1.5), None);
+        assert_eq!(layer.sample_at(2.0), Some(42.0));
+        assert_eq!(layer.sample_at(2.5), None);
+        assert_eq!(layer.sample_at(4.5), Some(85.0));
+
+        let runs = layer.contiguous_runs(None);
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[0], vec![(0.0, 10.0)]);
+        assert_eq!(runs[1], vec![(2.0, 42.0)]);
+        assert_eq!(runs[2], vec![(4.0, 80.0), (5.0, 90.0)]);
     }
 
     #[test]
