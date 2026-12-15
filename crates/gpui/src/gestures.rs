@@ -29,10 +29,14 @@ fn dominant_axis(delta: Point<Pixels>) -> Axis {
     }
 }
 
-fn lock_delta_to_axis(delta: &mut Point<Pixels>, axis: Axis) {
+fn lock_delta_to_axis<T: Clone + std::fmt::Debug + Default + PartialEq>(
+    delta: &mut Point<T>,
+    axis: Option<Axis>,
+) {
     match axis {
-        Axis::Vertical => delta.x = Pixels::ZERO,
-        Axis::Horizontal => delta.y = Pixels::ZERO,
+        Some(Axis::Vertical) => delta.x = T::default(),
+        Some(Axis::Horizontal) => delta.y = T::default(),
+        None => {}
     }
 }
 
@@ -97,9 +101,7 @@ impl OngoingScroll {
 
         self.last_event = Some(now);
         self.axis = axis;
-        if let Some(axis) = axis {
-            lock_delta_to_axis(delta, axis);
-        }
+        lock_delta_to_axis(delta, axis);
     }
 }
 
@@ -518,7 +520,7 @@ const VELOCITY_MAX_SAMPLES: usize = 20;
 /// [`TouchEvent`] stream for one touch at a time and resolves it into either
 /// a tap or a pan, following the competition model described in the module
 /// docs. Pans continue into post-release momentum when the touch lifts at
-/// speed; the window drives that phase through [`Self::tick_momentum`].
+/// speed; the window drives that phase through [`Self::tick_momentum_at`].
 ///
 /// Taps are currently surfaced as synthesized mouse presses rather than
 /// [`ClickEvent::Touch`](crate::ClickEvent), which keeps every existing
@@ -527,7 +529,7 @@ const VELOCITY_MAX_SAMPLES: usize = 20;
 /// A second finger can take over a pending tap or pan when a pinch listener
 /// accepts it. Elsewhere, extra fingers leave the original gesture alone.
 pub(crate) struct TouchGestureRecognizer {
-    tuning: GestureTuning,
+    pub(crate) tuning: GestureTuning,
     state: TouchGestureState,
     momentum: Option<Momentum>,
     last_tap: Option<CompletedTap>,
@@ -565,7 +567,7 @@ enum TouchGestureState {
     /// movement flows out as scroll events.
     Panning {
         touch: ActiveTouch,
-        axis: Axis,
+        axis: Option<Axis>,
     },
     /// The touch caught a fling: it is a pan from its first pixel, and can
     /// never be a tap, but its axis is its own — decided by its first
@@ -675,7 +677,7 @@ impl TouchGestureRecognizer {
     pub(crate) fn claim_pinch(&mut self, pinch: TouchPinch) -> Option<RecognizedTouchGesture> {
         self.last_tap = None;
         match mem::replace(&mut self.state, TouchGestureState::Pinching(pinch)) {
-            TouchGestureState::Panning { touch, .. } | TouchGestureState::Caught(touch) => {
+            TouchGestureState::Panning { touch, .. } => {
                 Some(RecognizedTouchGesture::Scroll(scroll_event(
                     touch.start_position,
                     Point::default(),
@@ -687,10 +689,7 @@ impl TouchGestureRecognizer {
     }
 
     #[cfg(test)]
-    fn handle_event(
-        &mut self,
-        event: &TouchEvent,
-    ) -> SmallVec<[RecognizedTouchGesture; 2]> {
+    fn handle_event(&mut self, event: &TouchEvent) -> SmallVec<[RecognizedTouchGesture; 2]> {
         self.handle_event_at(event, Instant::now())
     }
 
@@ -743,18 +742,8 @@ impl TouchGestureRecognizer {
                         velocity_tracker,
                     };
                     if caught_fling {
-                        // A touch that catches a fling is a drag from the
-                        // first pixel: waiting out the slop would freeze the
-                        // content mid-scroll and then jump. It can also never
-                        // be a tap; releasing it just leaves the content
-                        // stopped, as on Android and iOS. Which way it pans
-                        // is its own to decide: a finger that stops a
-                        // sideways fling and moves up scrolls up.
-                        recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
-                            touch.start_position,
-                            Point::default(),
-                            TouchPhase::Started,
-                        )));
+                        // Stop the fling immediately. Wait for a direction before
+                        // emitting Started so the new pan can choose its own target.
                         self.state = TouchGestureState::Caught(touch);
                     } else {
                         self.state = TouchGestureState::Pending {
@@ -773,35 +762,13 @@ impl TouchGestureRecognizer {
                     long_press_offered,
                     touch_drag_offered,
                 } if touch.id == event.id => {
-                    touch.velocity_tracker.push(now, event.position);
-                    touch.last_position = event.position;
-                    let accumulated = event.position - touch.start_position;
-                    if accumulated.magnitude() > f64::from(self.tuning.touch_slop) {
-                        // A pan breaks the tap sequence even when the next tap
-                        // is near the same point within the multi-tap interval.
-                        self.last_tap = None;
-                        // Carry the full movement so far into the first scroll
-                        // step: the content catches up to the finger instead
-                        // of losing the slop distance.
-                        let mut target = event.predicted_position.unwrap_or(event.position);
-                        let axis = dominant_axis(accumulated);
-                        let mut delta = target - touch.start_position;
-                        lock_delta_to_axis(&mut delta, axis);
-                        touch.last_movement = accumulated;
-                        lock_delta_to_axis(&mut touch.last_movement, axis);
-                        if movements_oppose(delta, touch.last_movement) {
-                            target = event.position;
-                            delta = accumulated;
-                            lock_delta_to_axis(&mut delta, axis);
-                        }
-                        touch.emitted_position = target;
-                        recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
-                            touch.start_position,
-                            delta,
-                            TouchPhase::Started,
-                        )));
-                        self.state = TouchGestureState::Panning { touch, axis };
+                    if (event.position - touch.start_position).magnitude()
+                        > f64::from(self.tuning.touch_slop)
+                    {
+                        recognized.push(self.start_pan(touch, event, now));
                     } else {
+                        touch.velocity_tracker.push(now, event.position);
+                        touch.last_position = event.position;
                         self.state = TouchGestureState::Pending {
                             touch,
                             deadline,
@@ -811,15 +778,10 @@ impl TouchGestureRecognizer {
                     }
                 }
                 TouchGestureState::Caught(touch) if touch.id == event.id => {
-                    let accumulated = event.position - touch.start_position;
-                    if accumulated == Point::default() {
+                    if event.position == touch.start_position {
                         self.state = TouchGestureState::Caught(touch);
                     } else {
-                        // The first movement picks the axis; from here on this
-                        // is an ordinary pan, so let the pan arm emit it.
-                        let axis = dominant_axis(accumulated);
-                        self.state = TouchGestureState::Panning { touch, axis };
-                        return self.handle_event_at(event, now);
+                        recognized.push(self.start_pan(touch, event, now));
                     }
                 }
                 TouchGestureState::Panning { mut touch, axis } if touch.id == event.id => {
@@ -906,14 +868,8 @@ impl TouchGestureRecognizer {
                         },
                     });
                 }
-                TouchGestureState::Caught(touch) if touch.id == event.id => {
-                    // Never moved: the content it stopped stays where it is.
-                    recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
-                        touch.start_position,
-                        Point::default(),
-                        TouchPhase::Ended,
-                    )));
-                }
+                // A finger that stopped momentum without moving is never a tap.
+                TouchGestureState::Caught(touch) if touch.id == event.id => {}
                 TouchGestureState::Panning { touch, axis } if touch.id == event.id => {
                     // The release deliberately contributes no velocity
                     // sample: it usually repeats the last movement's position
@@ -933,10 +889,7 @@ impl TouchGestureRecognizer {
                     } else {
                         touch.velocity_tracker.velocity()
                     };
-                    match axis {
-                        Axis::Vertical => velocity.x = 0.,
-                        Axis::Horizontal => velocity.y = 0.,
-                    }
+                    lock_delta_to_axis(&mut velocity, axis);
                     let speed = (velocity.x.powi(2) + velocity.y.powi(2)).sqrt();
                     let mut release_delta = event.position - touch.emitted_position;
                     lock_delta_to_axis(&mut release_delta, axis);
@@ -996,10 +949,9 @@ impl TouchGestureRecognizer {
                 other => self.state = other,
             },
             TouchPhase::Cancelled => match mem::replace(&mut self.state, TouchGestureState::Idle) {
-                TouchGestureState::Pending { touch, .. } if touch.id == event.id => {}
-                TouchGestureState::Panning { touch, .. } | TouchGestureState::Caught(touch)
-                    if touch.id == event.id =>
-                {
+                TouchGestureState::Pending { touch, .. } | TouchGestureState::Caught(touch)
+                    if touch.id == event.id => {}
+                TouchGestureState::Panning { touch, .. } if touch.id == event.id => {
                     recognized.push(RecognizedTouchGesture::Scroll(scroll_event(
                         touch.start_position,
                         Point::default(),
@@ -1024,6 +976,49 @@ impl TouchGestureRecognizer {
             },
         }
         recognized
+    }
+
+    fn start_pan(
+        &mut self,
+        mut touch: ActiveTouch,
+        event: &TouchEvent,
+        now: Instant,
+    ) -> RecognizedTouchGesture {
+        touch.velocity_tracker.push(now, event.position);
+        touch.last_position = event.position;
+        let origin = touch.start_position;
+        let accumulated = event.position - origin;
+        // A pan breaks the tap sequence even when the next tap
+        // is near the same point within the multi-tap interval.
+        self.last_tap = None;
+        // Carry the full movement so far into the first scroll
+        // step: the content catches up to the finger instead
+        // of losing the slop distance.
+        let mut target = event.predicted_position.unwrap_or(event.position);
+        let axis = Some(dominant_axis(accumulated));
+        let mut delta = target - origin;
+        lock_delta_to_axis(&mut delta, axis);
+        touch.last_movement = accumulated;
+        lock_delta_to_axis(&mut touch.last_movement, axis);
+        if movements_oppose(delta, touch.last_movement) {
+            target = event.position;
+            delta = accumulated;
+            lock_delta_to_axis(&mut delta, axis);
+        }
+        touch.emitted_position = target;
+        self.state = TouchGestureState::Panning { touch, axis };
+        RecognizedTouchGesture::Scroll(scroll_event(origin, delta, TouchPhase::Started))
+    }
+
+    // Routing uses the dominant axis. Once a two-dimensional target wins,
+    // give it the complete first step and leave both axes free through the fling.
+    pub(crate) fn unlock_pan(&mut self) -> Option<Point<Pixels>> {
+        let TouchGestureState::Panning { touch, axis } = &mut self.state else {
+            return None;
+        };
+        axis.take()?;
+        touch.last_movement = touch.last_position - touch.start_position;
+        Some(touch.emitted_position - touch.start_position)
     }
 
     pub(crate) fn pending_long_press(&self) -> Option<(TouchId, Instant)> {
@@ -1850,17 +1845,16 @@ mod tests {
             now + Duration::from_millis(200),
         );
         assert!(!recognizer.has_momentum());
-        let [
-            RecognizedTouchGesture::Scroll(closing),
-            RecognizedTouchGesture::Scroll(opening),
-        ] = recognized.as_slice()
-        else {
-            panic!("expected closing and opening scrolls, got {recognized:?}");
+        let [RecognizedTouchGesture::Scroll(closing)] = recognized.as_slice() else {
+            panic!("expected the fling to close, got {recognized:?}");
         };
         assert_eq!(closing.touch_phase, TouchPhase::Ended);
         assert!(closing.delta.pixel_delta(px(16.)).is_zero());
-        assert_eq!(opening.touch_phase, TouchPhase::Started);
-        assert!(opening.delta.pixel_delta(px(16.)).is_zero());
+        let release = recognizer.handle_event_at(
+            &touch_event(TouchId(2), TouchPhase::Ended, 100., 200.),
+            now + Duration::from_millis(216),
+        );
+        assert!(release.is_empty());
     }
 
     #[test]
@@ -1902,7 +1896,7 @@ mod tests {
         let [RecognizedTouchGesture::Scroll(scroll)] = recognized.as_slice() else {
             panic!("expected scroll, got {recognized:?}");
         };
-        assert_eq!(scroll.touch_phase, TouchPhase::Moved);
+        assert_eq!(scroll.touch_phase, TouchPhase::Started);
         assert_eq!(scroll.delta.pixel_delta(px(16.)), point(px(0.), px(-3.)));
 
         // Releasing the catch is not a tap.
@@ -1956,7 +1950,7 @@ mod tests {
         let [RecognizedTouchGesture::Scroll(scroll)] = recognized.as_slice() else {
             panic!("expected scroll, got {recognized:?}");
         };
-        assert_eq!(scroll.touch_phase, TouchPhase::Moved);
+        assert_eq!(scroll.touch_phase, TouchPhase::Started);
         assert_eq!(scroll.delta.pixel_delta(px(16.)), point(px(0.), px(-20.)));
 
         // And stays on that axis for the rest of the pan.

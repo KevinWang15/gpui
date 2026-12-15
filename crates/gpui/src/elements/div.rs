@@ -3706,7 +3706,11 @@ impl Interactivity {
                 if phase == DispatchPhase::Bubble && hitbox.is_scroll_target(window) {
                     let mut scroll_offset = scroll_offset.borrow_mut();
                     let old_scroll_offset = *scroll_offset;
-                    let mut delta = event.delta.pixel_delta(line_height);
+                    let mut delta = if allow_concurrent_scroll && !restrict_scroll_to_axis {
+                        window.concurrent_scroll_delta(event, line_height)
+                    } else {
+                        event.delta.pixel_delta(line_height)
+                    };
 
                     if restrict_scroll_to_axis
                         && event.delta.precise()

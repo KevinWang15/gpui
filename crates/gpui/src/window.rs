@@ -7645,6 +7645,25 @@ impl Window {
         }
     }
 
+    /// For a scroll target that supports simultaneous horizontal and vertical panning.
+    pub(crate) fn concurrent_scroll_delta(
+        &mut self,
+        event: &crate::ScrollEvent,
+        line_height: Pixels,
+    ) -> Point<Pixels> {
+        if event.source == crate::ScrollSource::Touch
+            && let Some(delta) = self.touch_gestures.unlock_pan()
+        {
+            return delta;
+        }
+        event.delta.pixel_delta(line_height)
+    }
+
+    /// The platform's movement threshold for distinguishing a tap from a drag.
+    pub fn touch_slop(&self) -> Pixels {
+        self.touch_gestures.tuning.touch_slop
+    }
+
     fn dispatch_recognized_touch_gesture(&mut self, gesture: RecognizedTouchGesture, cx: &mut App) {
         match gesture {
             RecognizedTouchGesture::Pinch(origin, event) => {
