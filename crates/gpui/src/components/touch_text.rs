@@ -306,15 +306,31 @@ pub(super) fn overlay<T: TouchText>(
         .bg(t.foreground)
         .text_color(t.background)
         .shadow_md();
-    let (anchor, pos) = if let Some(d) = active {
+    let (start, end) = if let Some(d) = active {
         let target = d.finger + d.offset;
-        let (left, right) = loupe(s.text(), s.index(target));
+        // Follow the moving end of the selection, even when the handles cross.
+        // The raw finger position can be several lines away from the caret.
+        let (index, caret) = if d.anchor == r.start {
+            (r.end, last)
+        } else {
+            (r.start, first)
+        };
+        let (left, right) = loupe(s.text(), index);
         bar = bar
+            .debug_selector(|| "text-loupe".into())
             .text_size(px(21.))
             .px(px(12.))
             .whitespace_nowrap()
             .child(left)
-            .child(div().w(px(2.)).h(px(24.)).bg(t.primary))
+            // The loupe uses inverse colors. Primary can match its background.
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .mx(px(1.))
+                    .w(px(2.))
+                    .h(px(24.))
+                    .bg(t.background),
+            )
             .child(right);
         let b = s.bounds();
         let mut edge = d.edge;
@@ -341,7 +357,8 @@ pub(super) fn overlay<T: TouchText>(
                 });
             });
         }
-        (Anchor::BottomCenter, point(target.x, target.y - px(46.)))
+        let Some(caret) = caret else { return root };
+        (caret, caret)
     } else {
         let Some(b) = first.or(last) else { return root };
         let editable = s.editable();
@@ -386,15 +403,13 @@ pub(super) fn overlay<T: TouchText>(
                     .child(label),
             );
         }
-        let x = (b.left() + last.unwrap_or(b).left()) * 0.5;
-        if b.top() >= w.fully_visible_bounds().top() + px(70.) {
-            (Anchor::BottomCenter, point(x, b.top() - px(18.)))
-        } else {
-            (
-                Anchor::TopCenter,
-                point(x, last.unwrap_or(b).bottom() + px(18.)),
-            )
-        }
+        (b, last.unwrap_or(b))
+    };
+    let x = (start.left() + end.left()) * 0.5;
+    let (anchor, pos) = if start.top() >= w.fully_visible_bounds().top() + px(70.) {
+        (Anchor::BottomCenter, point(x, start.top() - px(18.)))
+    } else {
+        (Anchor::TopCenter, point(x, end.bottom() + px(18.)))
     };
     root.child(
         deferred(

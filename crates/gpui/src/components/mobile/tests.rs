@@ -507,6 +507,45 @@ fn touch_edit_uses_current_word_and_keeps_undo(cx: &mut TestAppContext) {
 }
 
 #[crate::test]
+fn loupe_stays_with_the_selected_character_when_a_handle_crosses(cx: &mut TestAppContext) {
+    use crate::components::{InputState, input, touch_text::TouchText};
+    let field = cx.update(|cx| cx.new(|cx| InputState::new(cx).default_value("alpha beta gamma")));
+    let view = field.clone();
+    let cx = show(cx, move || {
+        div()
+            .pt(px(100.))
+            .pl(px(60.))
+            .child(input(&view).w_full())
+            .into_any_element()
+    });
+    let caret =
+        |cx: &mut VisualTestContext, i| cx.update(|_, cx| field.read(cx).caret(i, true).unwrap());
+    let word = caret(cx, 8).center();
+    touch(cx, Started, word.x.into(), word.y.into());
+    cx.executor().advance_clock(Duration::from_millis(700));
+    touch(cx, Ended, word.x.into(), word.y.into());
+    assert_eq!(cx.update(|_, cx| field.read(cx).selected_range()), 6..10);
+    let end = caret(cx, 10);
+    let y = f32::from(end.bottom()) + 6.;
+    touch(cx, Started, end.left().into(), y);
+    // Drag well below the field, then cross the fixed end of the selection.
+    for i in [12, 5] {
+        let target = caret(cx, i);
+        touch(cx, Moved, target.left().into(), y + 80.);
+        let loupe = cx.debug_bounds("text-loupe").unwrap();
+        assert!(loupe.bottom() < target.top());
+        assert!(
+            (loupe.center().x - target.left()).abs() <= px(1.),
+            "index {i}, loupe {loupe:?}, target {target:?}"
+        );
+    }
+    let target = caret(cx, 5);
+    touch(cx, Ended, target.left().into(), y + 80.);
+    assert_eq!(cx.update(|_, cx| field.read(cx).selected_range()), 5..6);
+    assert!(cx.debug_bounds("text-loupe").is_none());
+}
+
+#[crate::test]
 fn hold_selects_in_multiline_and_read_only_text(cx: &mut TestAppContext) {
     use crate::components::{
         SelectableTextState, TextBoxState, selectable_text, text_box, touch_text::TouchText,
