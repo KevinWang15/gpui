@@ -33,12 +33,6 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
             "Floating translucent windows, standalone launcher, ShortcutRecorder, WindowTitleBar, StatusBar, CompactStepper & OS hooks.",
         ),
         (
-            Page::Mobile,
-            LucideIcon::Smartphone,
-            "Mobile",
-            "Pull down to refresh a scrollable list with touch or a mouse.",
-        ),
-        (
             Page::Buttons,
             LucideIcon::MousePointerClick,
             "Buttons & Groups",
@@ -73,6 +67,12 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
             LucideIcon::Layers,
             "Overlays, Table & Feedback",
             "Modal Dialog, DropdownMenu, Popover, Toasts, Tooltips, sortable Table, Badges, Avatars & Progress.",
+        ),
+        (
+            Page::Mobile,
+            LucideIcon::Smartphone,
+            "Mobile",
+            "Pull down to refresh a scrollable list with touch or a mouse.",
         ),
         (
             Page::LucideIcons,

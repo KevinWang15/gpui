@@ -4,8 +4,8 @@ use std::time::Duration;
 use gpui::components::{mobile::pull_to_refresh, *};
 use gpui::icons::{Icon, LucideIcon};
 use gpui::{
-    App, Context, FontWeight, IntoElement, MouseButton, Pixels, PlatformInput, Point, Task,
-    TouchEvent, TouchId, TouchPhase, Window, div, prelude::*, px,
+    App, Context, FontWeight, IntoElement, MouseButton, Pixels, PlatformInput, Point, TouchEvent,
+    TouchId, TouchPhase, Window, div, prelude::*, px,
 };
 
 use crate::code_box::{code_snippet, preview_stage};
@@ -15,22 +15,28 @@ use crate::state::PlaygroundApp;
 pub struct MobileDemo {
     dragging: bool,
     updates: usize,
-    refresh: Option<Task<()>>,
+    refreshing: bool,
 }
 
-fn refresh(app: &mut PlaygroundApp, cx: &mut Context<PlaygroundApp>) {
-    if app.mobile.refresh.is_some() {
+fn refresh(app: &mut PlaygroundApp, window: &mut Window, cx: &mut Context<PlaygroundApp>) {
+    if app.mobile.refreshing {
         return;
     }
+    app.mobile.refreshing = true;
     app.log_event("PullToRefresh", "Requested an update", cx);
-    app.mobile.refresh = Some(cx.spawn(async move |app, cx| {
-        cx.background_executor().timer(Duration::from_secs(1)).await;
-        let _ = app.update(cx, |app, cx| {
-            app.mobile.updates += 1;
-            app.mobile.refresh = None;
-            app.log_event("PullToRefresh", "New activity arrived", cx);
-        });
-    }));
+
+    // Give the spinner a full second on screen, even on a slow first frame.
+    cx.on_next_frame(window, |_, _, cx| {
+        cx.spawn(async move |app, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let _ = app.update(cx, |app, cx| {
+                app.mobile.updates += 1;
+                app.mobile.refreshing = false;
+                app.log_event("PullToRefresh", "New activity arrived", cx);
+            });
+        })
+        .detach();
+    });
 }
 
 // Defer until mouse dispatch has finished. GPUI also synthesizes mouse clicks
@@ -51,9 +57,10 @@ fn touch(phase: TouchPhase, position: Point<Pixels>, window: &Window, cx: &mut A
 
 pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl IntoElement {
     let theme = cx.theme();
-    let busy = app.mobile.refresh.is_some();
+    let busy = app.mobile.refreshing;
     let list = div()
         .id("mobile-feed")
+        .text_color(theme.foreground)
         .size_full()
         .overflow_y_scroll()
         .children((1..=12).rev().map(|index| {
@@ -106,9 +113,10 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
                 .child(
                     button("refresh-builds")
                         .label("Refresh")
+                        .leading_icon(LucideIcon::RefreshCw)
                         .outline()
                         .loading(busy)
-                        .on_click(cx.listener(|app, _, _, cx| refresh(app, cx))),
+                        .on_click(cx.listener(|app, _, window, cx| refresh(app, window, cx))),
                 ),
         )
         .child(
@@ -147,9 +155,14 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
                     }),
                 )
                 .child(
-                    pull_to_refresh("feed", busy, cx.listener(|app, _, _, cx| refresh(app, cx)))
-                        .size_full()
-                        .child(list),
+                    pull_to_refresh(
+                        "feed",
+                        busy,
+                        cx.listener(|app, _, window, cx| refresh(app, window, cx)),
+                    )
+                    .size_full()
+                    .text_color(theme.primary)
+                    .child(list),
                 ),
         );
 

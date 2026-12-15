@@ -61,13 +61,13 @@ impl Render for PlaygroundApp {
             (Page::MediaExtras, LucideIcon::WandSparkles, Some("10")),
             (Page::Analytics, LucideIcon::ChartColumnStacked, Some("10")),
             (Page::NativeDesktop, LucideIcon::AppWindow, Some("11")),
-            (Page::Mobile, LucideIcon::Smartphone, Some("1")),
             (Page::Buttons, LucideIcon::MousePointerClick, Some("3")),
             (Page::Inputs, LucideIcon::TextCursorInput, Some("5")),
             (Page::Controls, LucideIcon::ToggleRight, Some("4")),
             (Page::Selection, LucideIcon::ListFilter, Some("2")),
             (Page::LayoutNavigation, LucideIcon::LayoutDashboard, Some("9")),
             (Page::OverlaysData, LucideIcon::Layers, Some("11")),
+            (Page::Mobile, LucideIcon::Smartphone, Some("1")),
         ];
         for (idx, &(page, icon, count)) in comp_items.iter().enumerate() {
             if !matches_nav(page) {
@@ -778,7 +778,6 @@ mod tests {
             Page::Overview,
             Page::AiComponents,
             Page::NativeDesktop,
-            Page::Mobile,
             Page::InteractiveBlur,
             Page::DataTrees,
             Page::PickersForms,
@@ -790,6 +789,7 @@ mod tests {
             Page::Selection,
             Page::LayoutNavigation,
             Page::OverlaysData,
+            Page::Mobile,
             Page::LucideIcons,
             Page::Palette,
         ];

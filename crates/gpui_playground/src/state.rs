@@ -1651,11 +1651,6 @@ impl PlaygroundApp {
                 .icon(LucideIcon::Sparkles)
                 .shortcut(&["G", "I"])
                 .keywords("blur spin loading drawer split rating copy otp stepper"),
-            CommandItem::new("nav-mobile", Page::Mobile.title())
-                .group("Navigation")
-                .subtitle("Pull to refresh and touch gestures")
-                .icon(LucideIcon::Smartphone)
-                .keywords(Page::Mobile.keywords()),
             CommandItem::new("nav-native-desktop", "Desktop & Windows")
                 .group("Navigation")
                 .subtitle("Floating popups, standalone launcher, hotkeys, tray & window chrome")
@@ -1696,6 +1691,11 @@ impl PlaygroundApp {
                 .group("Navigation")
                 .subtitle("Dialogs, native OS windows, toasts, popovers & sortable tables")
                 .icon(LucideIcon::Layers),
+            CommandItem::new("nav-mobile", Page::Mobile.title())
+                .group("Navigation")
+                .subtitle("Pull to refresh and touch gestures")
+                .icon(LucideIcon::Smartphone)
+                .keywords(Page::Mobile.keywords()),
             CommandItem::new("nav-icons", "Lucide Icons Gallery")
                 .group("Navigation")
                 .subtitle("Browse all 2,092 bundled Lucide SVG icons")
