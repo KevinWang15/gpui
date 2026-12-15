@@ -67,11 +67,13 @@ impl RenderOnce for MobilePages {
         let (bounds, probe) = measure(&self.id, w, cx);
         let width = f32::from(bounds.size.width).max(1.);
         let motion = w.use_keyed_state((self.id.clone(), "pages"), cx, |_, _| Motion::at(base));
+        let interactive = self.enabled && n > 0;
         let pos = motion.update(cx, |m, cx| {
-            if !m.dragging() && m.target != base {
+            // Removing the scroll region also removes its release listener.
+            if !interactive && m.dragging() {
                 m.settle(base, cx.background_executor().now());
             }
-            m.draw(w, cx)
+            m.follow(base, w, cx)
         });
         let can_back = current > 0 && self.enabled;
         let mut root = div()
@@ -111,7 +113,7 @@ impl RenderOnce for MobilePages {
                     }
                 });
         }
-        if self.enabled && n > 0 {
+        if interactive {
             root = root
                 .when(stack, |d| d.prioritize_touch_scroll())
                 .custom_scroll(

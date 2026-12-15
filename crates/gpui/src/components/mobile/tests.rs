@@ -45,6 +45,17 @@ fn touch(cx: &mut VisualTestContext, phase: TouchPhase, x: f32, y: f32) {
     cx.run_until_parked();
 }
 
+fn tap(cx: &mut VisualTestContext, x: f32, y: f32) {
+    touch(cx, Started, x, y);
+    touch(cx, Ended, x, y);
+}
+
+fn swipe(cx: &mut VisualTestContext, from: (f32, f32), to: (f32, f32)) {
+    touch(cx, Started, from.0, from.1);
+    touch(cx, Moved, to.0, to.1);
+    touch(cx, Ended, to.0, to.1);
+}
+
 #[crate::test]
 fn horizontal_swipe_and_vertical_list_share_a_row(cx: &mut TestAppContext) {
     let scroll = ScrollHandle::new();
@@ -71,17 +82,12 @@ fn horizontal_swipe_and_vertical_list_share_a_row(cx: &mut TestAppContext) {
             .child(div().h(px(540.)))
             .into_any_element()
     });
-    touch(cx, Started, 220., 30.);
-    touch(cx, Moved, 10., 30.);
-    touch(cx, Ended, 10., 30.);
+    swipe(cx, (220., 30.), (10., 30.));
     assert_eq!(seen.get(), 0, "full swipe must be opt-in");
     assert_eq!(scroll.offset().y, px(0.));
-    touch(cx, Started, 206., 30.);
-    touch(cx, Ended, 206., 30.);
+    tap(cx, 206., 30.);
     assert_eq!(seen.get(), 1);
-    touch(cx, Started, 100., 70.);
-    touch(cx, Moved, 98., 10.);
-    touch(cx, Ended, 98., 10.);
+    swipe(cx, (100., 70.), (98., 10.));
     assert!(scroll.offset().y < px(0.));
 }
 
@@ -128,9 +134,7 @@ fn stack_only_pops_after_a_committed_edge_pan(cx: &mut TestAppContext) {
         touch(cx, phase, end, 100.);
         assert_eq!(seen.get(), None);
     }
-    touch(cx, Started, 10., 100.);
-    touch(cx, Moved, 210., 100.);
-    touch(cx, Ended, 210., 100.);
+    swipe(cx, (10., 100.), (210., 100.));
     assert_eq!(seen.get(), Some(0));
 }
 
@@ -231,9 +235,9 @@ fn raw_pinch_scales_the_canvas_without_clicking_and_accepts_the_next_pan(cx: &mu
     redraw(cx);
     let zoomed = cx.debug_bounds("photo").unwrap();
     assert_eq!(zoomed.size.width, px(480.));
-    touch(cx, Started, 80., 120.);
-    touch(cx, Moved, 135., 120.);
-    touch(cx, Ended, 135., 120.);
+    // The first finger did not move. The same part of the print stays under it.
+    assert_eq!(zoomed.left() + px(80.) * 2., px(80.));
+    swipe(cx, (80., 120.), (135., 120.));
     redraw(cx);
     assert!(cx.debug_bounds("photo").unwrap().left() > zoomed.left());
 }
@@ -281,12 +285,10 @@ fn filtered_picker_reports_original_indices_and_uses_the_whole_row(cx: &mut Test
         )
         .into_any_element()
     });
-    touch(cx, Started, 60., 23.);
-    touch(cx, Ended, 60., 23.);
+    tap(cx, 60., 23.);
     cx.simulate_input("pArK");
     redraw(cx);
-    touch(cx, Started, 212., 125.);
-    touch(cx, Ended, 212., 125.);
+    tap(cx, 212., 125.);
     assert_eq!(picked.get(), Some(3));
 }
 
@@ -375,9 +377,7 @@ fn edge_back_outranks_nested_pager_only_at_the_edge(cx: &mut TestAppContext) {
     });
     for (start, end, name) in [(60., 222., "pager"), (10., 180., "stack")] {
         seen.set("");
-        touch(cx, Started, start, 120.);
-        touch(cx, Moved, end, 120.);
-        touch(cx, Ended, end, 120.);
+        swipe(cx, (start, 120.), (end, 120.));
         assert_eq!(seen.get(), name);
     }
 }
@@ -459,14 +459,13 @@ fn touch_edit_uses_current_word_and_keeps_undo(cx: &mut TestAppContext) {
     let (x, y) = (f32::from(hold_at.x), f32::from(hold_at.y));
     touch(cx, Started, x, y);
     cx.executor().advance_clock(Duration::from_millis(700));
-    touch(cx, Ended, x, y);
+    touch(cx, Moved, x + 1., y);
+    touch(cx, Ended, x + 1., y);
     assert_eq!(cx.update(|_, cx| f.read(cx).selected_range()), 0..5);
     let end = cx.update(|_, cx| f.read(cx).caret(5, true).unwrap());
     let to = cx.update(|_, cx| f.read(cx).caret(8, true).unwrap());
     let y = f32::from(end.bottom()) + 6.;
-    touch(cx, Started, end.left().into(), y);
-    touch(cx, Moved, to.left().into(), y);
-    touch(cx, Ended, to.left().into(), y);
+    swipe(cx, (end.left().into(), y), (to.left().into(), y));
     assert_eq!(cx.update(|_, cx| f.read(cx).selected_range()), 0..8);
     cx.update(|w, cx| f.update(cx, |s, cx| s.edit(Edit::Cut, w, cx)));
     assert_eq!(cx.update(|_, cx| f.read(cx).value().to_owned()), "ta");
@@ -583,8 +582,7 @@ fn gallery_pans_while_zoomed_and_dismisses_only_at_fit(cx: &mut TestAppContext) 
     });
     for zoomed in [true, false] {
         for _ in 0..2 {
-            touch(cx, Started, 110., 100.);
-            touch(cx, Ended, 110., 100.);
+            tap(cx, 110., 100.);
         }
         redraw(cx);
         assert_eq!(
@@ -640,4 +638,288 @@ fn touch_controls_leave_passwords_and_ime_preedit_to_the_editor(cx: &mut TestApp
         assert!(ime.read(cx).has_marked_text());
         assert_eq!(ime.read(cx).value(), "中文");
     });
+}
+
+#[crate::test]
+fn pinned_header_blocks_taps_but_allows_scrolling(cx: &mut TestAppContext) {
+    let taps = Rc::new(Cell::new(0));
+    let count = taps.clone();
+    let cx = show(cx, move || {
+        let count = count.clone();
+        collapsible_header("list", "Inbox")
+            .child(
+                div()
+                    .id("row")
+                    .debug_selector(|| "under-title".into())
+                    .h(px(180.))
+                    .on_click(move |_, _, _| count.set(count.get() + 1)),
+            )
+            .child(div().h(px(600.)))
+            .into_any_element()
+    });
+    swipe(cx, (45., 210.), (45., 110.));
+    redraw(cx);
+    assert_eq!(cx.debug_bounds("under-title").unwrap().top(), px(0.));
+    tap(cx, 45., 25.);
+    assert_eq!(taps.get(), 0);
+    swipe(cx, (45., 25.), (45., 85.));
+    redraw(cx);
+    assert_eq!(cx.debug_bounds("under-title").unwrap().top(), px(60.));
+}
+
+#[crate::test]
+fn sheet_tracks_changing_stops_while_open(cx: &mut TestAppContext) {
+    let fraction = Rc::new(Cell::new(0.5));
+    let stop = fraction.clone();
+    let cx = show(cx, move || {
+        bottom_sheet("details", true, |_, _, _| {})
+            .snap_points([stop.get()])
+            .child(
+                div()
+                    .id("mark")
+                    .debug_selector(|| "first-row".into())
+                    .h(px(30.)),
+            )
+            .into_any_element()
+    });
+    let top = cx.debug_bounds("first-row").unwrap().top();
+    fraction.set(0.75);
+    redraw(cx);
+    assert_eq!(cx.debug_bounds("first-row").unwrap().top(), top - px(60.));
+}
+
+#[crate::test]
+fn dismissing_a_sheet_blocks_repeat_taps_during_exit(cx: &mut TestAppContext) {
+    let count = Rc::new(Cell::new(0));
+    let calls = count.clone();
+    let cx = show(cx, move || {
+        let pressed = calls.clone();
+        let underneath = calls.clone();
+        div()
+            .size_full()
+            .relative()
+            .child(
+                div()
+                    .id("underneath")
+                    .size_full()
+                    .on_click(move |_, _, _| underneath.set(50)),
+            )
+            .child(
+                bottom_sheet("details", calls.get() == 0, |_, _, _| {})
+                    .snap_points([1.])
+                    .child(
+                        div()
+                            .id("submit")
+                            .h(px(100.))
+                            .on_click(move |_, _, _| pressed.set(pressed.get() + 1)),
+                    ),
+            )
+            .into_any_element()
+    });
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    for _ in 0..2 {
+        tap(cx, 100., 70.);
+        redraw(cx);
+        assert_eq!(count.get(), 1);
+    }
+    cx.executor().advance_clock(Duration::from_millis(350));
+    redraw(cx);
+    tap(cx, 100., 70.);
+    assert_eq!(count.get(), 50);
+}
+
+#[crate::test]
+fn disabling_pager_mid_drag_restores_the_selected_page(cx: &mut TestAppContext) {
+    let enabled = Rc::new(Cell::new(true));
+    let active = enabled.clone();
+    let cx = show(cx, move || {
+        swipe_pager("pages", 0, |_, _, _| panic!("disabled pager changed page"))
+            .gestures_enabled(active.get())
+            .child(
+                div()
+                    .id("page-a")
+                    .debug_selector(|| "first-page".into())
+                    .size_full(),
+            )
+            .child(div().size_full())
+            .into_any_element()
+    });
+    touch(cx, Started, 210., 110.);
+    touch(cx, Moved, 60., 110.);
+    redraw(cx);
+    assert!(cx.debug_bounds("first-page").unwrap().left() < px(0.));
+    enabled.set(false);
+    redraw(cx);
+    touch(cx, Ended, 60., 110.);
+    enabled.set(true);
+    redraw(cx);
+    assert_eq!(cx.debug_bounds("first-page").unwrap().left(), px(0.));
+}
+
+#[crate::test]
+fn zoomed_pan_follows_both_axes_of_the_finger(cx: &mut TestAppContext) {
+    let cx = show(cx, || {
+        zoomable_view("image")
+            .child(
+                div()
+                    .id("art")
+                    .debug_selector(|| "print".into())
+                    .size_full(),
+            )
+            .into_any_element()
+    });
+    for _ in 0..2 {
+        tap(cx, 120., 120.);
+    }
+    redraw(cx);
+    let start = cx.debug_bounds("print").unwrap().origin;
+    touch(cx, Started, 120., 120.);
+    touch(cx, Moved, 144., 150.);
+    touch(cx, Moved, 174., 152.);
+    touch(cx, Ended, 174., 152.);
+    redraw(cx);
+    assert_eq!(
+        cx.debug_bounds("print").unwrap().origin - start,
+        point(px(54.), px(32.))
+    );
+}
+
+#[crate::test]
+fn a_swipe_can_take_over_from_list_momentum(cx: &mut TestAppContext) {
+    let page = Rc::new(Cell::new(0));
+    let selected = page.clone();
+    let cx = show(cx, move || {
+        let selected = selected.clone();
+        swipe_pager("inbox", 0, move |i, _, _| selected.set(*i))
+            .child(
+                div()
+                    .id("list")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .child(div().h(px(1000.))),
+            )
+            .child(div())
+            .into_any_element()
+    });
+    touch(cx, Started, 200., 220.);
+    for y in [190., 160., 130., 100.] {
+        cx.executor().advance_clock(Duration::from_millis(12));
+        touch(cx, Moved, 200., y);
+    }
+    touch(cx, Ended, 200., 100.);
+    swipe(cx, (210., 90.), (25., 90.));
+    assert_eq!(page.get(), 1);
+}
+
+#[crate::test]
+fn nudging_an_open_swipe_row_closed_never_runs_its_first_command(cx: &mut TestAppContext) {
+    let calls = Rc::new(Cell::new(0));
+    let taps = calls.clone();
+    let cx = show(cx, move || {
+        let taps = taps.clone();
+        let action = MobileAction::new("Remove", LucideIcon::X, move |_, _, _| {
+            taps.set(taps.get() + 1)
+        });
+        swipe_actions("row")
+            .trailing(action.clone())
+            .trailing(action.clone())
+            .trailing(action)
+            .full_swipe(true)
+            .child(div().h(px(72.)))
+            .into_any_element()
+    });
+    // Opening the three actions exposes 180 of the row's 240 pixels.
+    for (from, to) in [(210., 80.), (24., 37.)] {
+        swipe(cx, (from, 36.), (to, 36.));
+        redraw(cx);
+        assert_eq!(calls.get(), 0);
+    }
+}
+
+#[crate::test]
+fn a_changed_list_cancels_an_in_progress_reorder(cx: &mut TestAppContext) {
+    let count = Rc::new(Cell::new(4));
+    let rows = count.clone();
+    let cx = show(cx, move || {
+        reorderable_list("items", px(50.), |_, _, _| panic!("stale move"))
+            .children((0..rows.get()).map(|i| i.to_string()))
+            .into_any_element()
+    });
+    touch(cx, Started, 45., 75.);
+    cx.executor().advance_clock(Duration::from_millis(700));
+    touch(cx, Moved, 45., 130.);
+    count.set(3);
+    redraw(cx);
+    touch(cx, Ended, 45., 130.);
+}
+
+#[crate::test]
+fn tab_reselection_does_not_repeat_selection_feedback(cx: &mut TestAppContext) {
+    let events = Rc::new(Cell::new(0));
+    let taps = Rc::new(Cell::new(0));
+    let current = Rc::new(Cell::new(0));
+    let selected = current.clone();
+    let changes = taps.clone();
+    let cx = show(cx, move || {
+        let index = selected.clone();
+        let taps = changes.clone();
+        bottom_navigation("tabs", selected.get(), move |i, _, _| {
+            taps.set(taps.get() + 1);
+            index.set(*i);
+        })
+        .tab("Inbox", LucideIcon::Inbox, 0)
+        .tab("Starred", LucideIcon::Star, 107)
+        .into_any_element()
+    });
+    let calls = events.clone();
+    cx.update(|w, _| {
+        w.set_haptic_handler(move |feedback| {
+            assert_eq!(feedback, crate::HapticFeedback::Selection);
+            calls.set(calls.get() + 1);
+        })
+    });
+    for _ in 0..2 {
+        tap(cx, 175., 36.);
+        redraw(cx);
+    }
+    assert_eq!(current.get(), 1);
+    assert_eq!(taps.get(), 2);
+    assert_eq!(events.get(), 1);
+}
+
+#[crate::test]
+fn removing_an_action_restores_the_open_row(cx: &mut TestAppContext) {
+    let show_action = Rc::new(Cell::new(true));
+    let visible = show_action.clone();
+    let cx = show(cx, move || {
+        swipe_actions("row")
+            .when(visible.get(), |row| {
+                row.trailing(MobileAction::new("Save", LucideIcon::Check, |_, _, _| {}))
+            })
+            .child(div().id("body").debug_selector(|| "body".into()).h(px(60.)))
+            .into_any_element()
+    });
+    swipe(cx, (210., 40.), (100., 40.));
+    redraw(cx);
+    assert!(cx.debug_bounds("body").unwrap().left() < px(0.));
+    show_action.set(false);
+    redraw(cx);
+    assert_eq!(cx.debug_bounds("body").unwrap().left(), px(0.));
+}
+
+#[crate::test]
+fn replacing_text_during_a_hold_ends_touch_selection(cx: &mut TestAppContext) {
+    use crate::components::{InputState, input, touch_text::TouchText};
+    let f = cx.update(|cx| cx.new(|cx| InputState::new(cx).default_value("alpha beta")));
+    let field = f.clone();
+    let cx = show(cx, move || input(&field).w_full().into_any_element());
+    let at = cx.update(|_, cx| f.read(cx).caret(2, false).unwrap().center());
+    touch(cx, Started, at.x.into(), at.y.into());
+    cx.executor().advance_clock(Duration::from_millis(700));
+    cx.update(|_, cx| f.update(cx, |s, cx| s.set_value("另外一行", cx)));
+    redraw(cx);
+    touch(cx, Moved, 1., at.y.into());
+    touch(cx, Ended, 1., at.y.into());
+    let end = "另外一行".len();
+    assert_eq!(cx.update(|_, cx| f.read(cx).selected_range()), end..end);
 }

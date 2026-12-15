@@ -57,7 +57,7 @@ impl ParentElement for BottomSheet {
     }
 }
 fn nearest_stop(stops: &[f32], projected: f32) -> f32 {
-    stops.iter().copied().fold(0., |best, n| {
+    stops.iter().copied().fold(stops[0], |best, n| {
         if (n - projected).abs() < (best - projected).abs() {
             n
         } else {
@@ -80,13 +80,14 @@ impl RenderOnce for BottomSheet {
         let first = self.stops[0];
         let max = *self.stops.last().unwrap();
         let height = state.update(cx, |motion, cx| {
-            if self.open != (motion.target > 0.) {
-                motion.settle(
-                    if self.open { self.stops[0] } else { 0. },
-                    cx.background_executor().now(),
-                );
-            }
-            motion.draw(window, cx).clamp(0., max)
+            // Content-sized sheets can change stops when the keyboard or
+            // available height changes. Keep the nearest open stop.
+            let target = if self.open {
+                nearest_stop(&self.stops, motion.target)
+            } else {
+                0.
+            };
+            motion.follow(target, window, cx).clamp(0., max)
         });
         let root = div().absolute().inset_0().child(probe);
         if !self.open && height == 0. {
@@ -114,7 +115,11 @@ impl RenderOnce for BottomSheet {
                     motion.value = motion.value.clamp(0., max);
                     cx.notify();
                     if let Some(projected) = end {
-                        let to = nearest_stop(&self.stops, projected);
+                        let to = if projected <= first * 0.5 {
+                            0.
+                        } else {
+                            nearest_stop(&self.stops, projected)
+                        };
                         motion.settle(to, now);
                         return to == 0.;
                     }
@@ -190,6 +195,11 @@ impl RenderOnce for BottomSheet {
                     .bottom(bottom)
                     .child(panel),
             )
+            // Keep the exit animation visible without accepting a second
+            // tap on the sheet, its backdrop, or the content behind it.
+            .when(!self.open, |el| {
+                el.child(div().absolute().inset_0().occlude())
+            })
             .into_any_element()
     }
 }

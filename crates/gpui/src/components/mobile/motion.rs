@@ -55,6 +55,7 @@ pub(super) fn measure(
 pub(super) struct Motion {
     pub value: f32,
     pub target: f32,
+    pub origin: f32,
     start: Option<(Instant, f32)>,
     sample: Option<Instant>,
     velocity: f32,
@@ -75,6 +76,13 @@ impl Motion {
         self.sample = None;
         self.target = to;
         self.start = Some((now, self.value));
+    }
+    /// A change from the owner supersedes a gesture that started on the old value.
+    pub fn follow(&mut self, target: f32, window: &Window, cx: &App) -> f32 {
+        if self.target != target {
+            self.settle(target, cx.background_executor().now());
+        }
+        self.draw(window, cx)
     }
     pub fn draw(&mut self, window: &Window, cx: &App) -> f32 {
         if let Some((start, from)) = self.start {
@@ -106,6 +114,7 @@ impl Motion {
     ) -> Option<f32> {
         if phase == TouchPhase::Started {
             self.start = None;
+            self.origin = self.value;
             self.velocity = 0.;
             self.sample = Some(now);
         }

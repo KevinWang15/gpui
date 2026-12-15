@@ -3,12 +3,13 @@ use crate::components::{ActiveTheme, Button};
 use crate::icons::LucideIcon;
 use crate::{
     AnyElement, App, Bounds, ElementId, IntoElement, ParentElement, Pixels, Point, RenderOnce,
-    Window, div, prelude::*, px,
+    TouchPhase, Window, div, prelude::*, px,
 };
 
 struct Zoom {
     scale: f32,
     offset: Point<Pixels>,
+    pinch_center: Option<Point<Pixels>>,
 }
 impl Zoom {
     fn constrain(&mut self, b: Bounds<Pixels>) {
@@ -69,6 +70,7 @@ impl RenderOnce for ZoomableView {
         let state = w.use_keyed_state((self.id.clone(), "zoom"), cx, |_, _| Zoom {
             scale: 1.,
             offset: Point::default(),
+            pinch_center: None,
         });
         let max = self.max;
         let (scale, offset) = state.update(cx, |z, _| {
@@ -79,13 +81,13 @@ impl RenderOnce for ZoomableView {
         let size = bounds.size.map(|v| v * scale);
         let origin = bounds.size.map(|v| v * ((1. - scale) * 0.5));
         let pan = state.clone();
+        let pinch = state.clone();
         let zoom = move |p: Point<Pixels>, factor: f32, cx: &mut App| {
             state.update(cx, |z, cx| {
                 z.focus(bounds, p, (z.scale * factor).clamp(1., max));
                 cx.notify();
             })
         };
-        let pinch = zoom.clone();
         let tap = zoom.clone();
         let mut root = div()
             .id(self.id)
@@ -109,16 +111,33 @@ impl RenderOnce for ZoomableView {
                     }),
             )
             .on_pinch(move |e, w, cx| {
-                pinch(e.position, 1. + e.delta, cx);
+                pinch.update(cx, |z, cx| {
+                    // Translate with the midpoint before scaling. If only one
+                    // finger moves, the image stays fixed under the other.
+                    if e.phase == TouchPhase::Moved
+                        && let Some(previous) = z.pinch_center
+                    {
+                        z.offset += e.position - previous;
+                    }
+                    z.pinch_center = matches!(e.phase, TouchPhase::Started | TouchPhase::Moved)
+                        .then_some(e.position);
+                    z.focus(
+                        bounds,
+                        e.position,
+                        (z.scale * (1. + e.delta)).clamp(1., max),
+                    );
+                    cx.notify();
+                });
                 w.prevent_default();
                 cx.stop_propagation();
             })
             .custom_scroll(
                 pan.entity_id(),
                 move |_, _| scale > 1.,
-                move |e, _, cx| {
+                move |e, w, cx| {
+                    let delta = w.concurrent_scroll_delta(e, px(22.));
                     pan.update(cx, |z, cx| {
-                        z.offset += e.delta.pixel_delta(px(22.));
+                        z.offset += delta;
                         z.constrain(bounds);
                         cx.notify();
                     });

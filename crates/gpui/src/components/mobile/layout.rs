@@ -224,6 +224,7 @@ impl RenderOnce for CollapsibleHeader {
                     .top_0()
                     .w_full()
                     .h(px(100. - 48. * fraction))
+                    .block_mouse_except_scroll()
                     .bg(t.background)
                     .border_b_1()
                     .border_color(t.border.opacity(fraction))

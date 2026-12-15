@@ -78,7 +78,7 @@ impl SwipeActions {
         self.group = Some(group.clone());
         self
     }
-    /// Run the first action after dragging at least two thirds of the row.
+    /// Run the first action after dragging through two thirds of the remaining row.
     pub fn full_swipe(mut self, enabled: bool) -> Self {
         self.full = enabled;
         self
@@ -96,7 +96,6 @@ impl RenderOnce for SwipeActions {
         let width = f32::from(bounds.size.width);
         let state =
             window.use_keyed_state((self.id.clone(), "slide"), cx, |_, _| Motion::default());
-        let (x, dragging) = state.update(cx, |m, cx| (m.draw(window, cx), m.dragging()));
         let mut row = div()
             .id(self.id)
             .relative()
@@ -106,6 +105,18 @@ impl RenderOnce for SwipeActions {
         let unit = 76f32.min(width / (self.leading.len().max(self.trailing.len()) + 1) as f32);
         let left = self.leading.len() as f32 * unit;
         let right = self.trailing.len() as f32 * unit;
+        let (x, dragging) = state.update(cx, |m, cx| {
+            // The revealed side is stable, but its width can change with
+            // rotation or the actions available for this row.
+            let target = if m.target > 0. {
+                left
+            } else if m.target < 0. {
+                -right
+            } else {
+                0.
+            };
+            (m.follow(target, window, cx), m.dragging())
+        });
         // Resist dragging beyond the commands without losing the raw distance
         // needed when the user reverses direction.
         let extent = if x > 0. { left } else { right };
@@ -218,7 +229,11 @@ impl RenderOnce for SwipeActions {
                     m.value = m.value.clamp(-bound(right), bound(left));
                     cx.notify();
                     if let Some(end) = projected {
-                        let execute = self.full && width > 0. && m.value.abs() >= width * 2. / 3.;
+                        // An already revealed action must not execute on a closing swipe.
+                        let start = (m.origin * m.value.signum()).max(0.);
+                        let execute = self.full
+                            && width > start
+                            && m.value.abs() - start >= (width - start) * 2. / 3.;
                         let stop = if execute {
                             0.
                         } else if end > left * 0.5 {

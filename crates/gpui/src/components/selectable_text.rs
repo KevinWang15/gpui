@@ -358,6 +358,7 @@ impl SelectableTextState {
     /// Sets initial text content.
     pub fn default_value(mut self, text: impl Into<SharedString>) -> Self {
         self.text = text.into();
+        self.touch = Default::default();
         self.chunks = Arc::new(split_chunks(self.text.as_ref()));
         self.list_state
             .reset_with_uniform_height(self.chunks.len(), self.line_height);
@@ -496,6 +497,7 @@ impl SelectableTextState {
 
     /// Clears the current selection.
     pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.touch = Default::default();
         self.is_selecting = false;
         self.autoscroll_task = None;
         self.last_drag_position = None;

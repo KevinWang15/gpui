@@ -658,6 +658,7 @@ impl TextBoxState {
             next = next.chars().take(max).collect();
         }
         self.content = next;
+        self.touch = Default::default();
         self.content_generation = self.content_generation.wrapping_add(1);
         let len = self.content.len();
         self.selected_range = len..len;

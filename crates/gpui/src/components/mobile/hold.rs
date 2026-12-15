@@ -103,6 +103,7 @@ impl RenderOnce for LongPressMenu {
 
 #[derive(Clone, Copy)]
 struct Drag {
+    len: usize,
     from: usize,
     to: usize,
     delta: Pixels,
@@ -113,10 +114,10 @@ struct Drag {
 }
 
 impl Drag {
-    fn update(&mut self, height: Pixels, len: usize, scroll: Pixels, w: &Window) {
+    fn update(&mut self, height: Pixels, scroll: Pixels, w: &Window) {
         self.delta = self.finger.y - self.origin.y + (self.initial_scroll - scroll);
-        let to =
-            (self.from as f32 + (self.delta / height).round()).clamp(0., (len - 1) as f32) as usize;
+        let to = (self.from as f32 + (self.delta / height).round()).clamp(0., (self.len - 1) as f32)
+            as usize;
         if self.to != to {
             self.to = to;
             w.haptic_feedback(crate::HapticFeedback::Selection);
@@ -126,6 +127,7 @@ impl Drag {
 
 /// A list of fixed-height rows. Hold any row, then drag it to a new slot.
 /// Put the list in a scroll container when there are more rows than fit.
+/// Keep row order stable during a drag. A count change cancels the move.
 #[derive(IntoElement)]
 pub struct ReorderableList {
     id: ElementId,
@@ -166,7 +168,7 @@ impl RenderOnce for ReorderableList {
         let h = self.height;
         let drag = w.use_keyed_state((self.id.clone(), "reordering"), cx, |_, _| None::<Drag>);
         let active = drag.update(cx, |slot, cx| {
-            if !w.has_long_press_capture(&drag) || slot.is_some_and(|d| d.from >= len) {
+            if !w.has_long_press_capture(&drag) || slot.is_some_and(|d| d.len != len) {
                 *slot = None;
             }
             if let (Some(d), Some(scroll)) = (slot.as_mut(), &self.scroll)
@@ -174,7 +176,7 @@ impl RenderOnce for ReorderableList {
             {
                 d.edge
                     .scroll_y(scroll, d.finger, cx.background_executor().now(), w);
-                d.update(h, len, scroll.offset().y, w);
+                d.update(h, scroll.offset().y, w);
             }
             *slot
         });
@@ -218,11 +220,12 @@ impl RenderOnce for ReorderableList {
                         let from =
                             (((e.start_position.y - b.top()) / h).floor() as usize).min(len - 1);
                         *slot = Some(Drag {
+                            len,
                             from,
                             to: from,
                             delta: px(0.),
                             origin: e.start_position,
-                            finger: e.position,
+                            finger: e.start_position,
                             initial_scroll: scroll,
                             edge: Default::default(),
                         });
@@ -232,13 +235,17 @@ impl RenderOnce for ReorderableList {
                         return None;
                     }
                     let d = slot.as_mut()?;
-                    d.finger = e.position;
-                    d.update(h, len, scroll, w);
+                    if d.finger != d.origin
+                        || (e.position - d.origin).magnitude() > f64::from(w.touch_slop())
+                    {
+                        d.finger = e.position;
+                    }
+                    d.update(h, scroll, w);
                     if e.phase != TouchPhase::Ended {
                         return None;
                     }
                     let Drag { from, to, .. } = slot.take()?;
-                    (from < len && from != to).then_some((from, to))
+                    (from != to).then_some((from, to))
                 });
                 if let Some(pair) = moved {
                     (self.on_move)(&pair, w, cx);

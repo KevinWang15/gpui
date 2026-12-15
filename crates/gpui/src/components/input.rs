@@ -535,6 +535,7 @@ impl InputState {
             next = next.chars().take(max).collect();
         }
         self.content = next;
+        self.touch = Default::default();
         let len = self.content.len();
         self.selected_range = len..len;
         self.selection_reversed = false;
@@ -606,6 +607,7 @@ impl InputState {
             next = next.chars().take(max).collect();
         }
         self.content = next;
+        self.touch = Default::default();
         let len = self.content.len();
         self.selected_range = len..len;
         self.selection_reversed = false;

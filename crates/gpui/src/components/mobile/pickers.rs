@@ -164,12 +164,7 @@ impl RenderOnce for WheelPicker {
         let selected = self.selected.min(n - 1);
         let base = selected as f32;
         let state = w.use_keyed_state((self.id, "wheel"), cx, |_, _| Motion::at(base));
-        let pos = state.update(cx, |m, cx| {
-            if !m.dragging() && m.target != base {
-                m.settle(base, cx.background_executor().now());
-            }
-            m.draw(w, cx)
-        });
+        let pos = state.update(cx, |m, cx| m.follow(base, w, cx));
         el = el.child(
             div()
                 .absolute()

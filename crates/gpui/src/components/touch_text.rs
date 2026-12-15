@@ -76,7 +76,10 @@ pub(super) fn select_word<T: TouchText>(
 ) {
     let r = word(s.text(), s.index(pos));
     s.select(r.start, r.end, w, cx);
-    s.touch().open = true;
+    *s.touch() = Selection {
+        open: true,
+        drag: None,
+    };
     cx.notify();
 }
 
@@ -180,20 +183,32 @@ pub(super) fn overlay<T: TouchText>(
                             w.request_virtual_keyboard();
                         }
                         select_word(s, e.position, w, cx);
-                        let anchor = s.range().start;
+                        return;
+                    }
+                    if !s.touch().open {
+                        return;
+                    }
+                    if e.phase == TouchPhase::Moved && s.touch().drag.is_none() {
+                        // Wait for a deliberate drag before changing the word
+                        // selection or starting edge scrolling.
+                        if (e.position - e.start_position).magnitude() <= f64::from(w.touch_slop())
+                        {
+                            return;
+                        }
+                        let range = s.range();
+                        let anchor = if s.index(e.position) < range.start {
+                            range.end
+                        } else {
+                            range.start
+                        };
                         s.touch().drag = Some(Drag {
                             anchor,
                             finger: e.position,
                             offset: Point::default(),
                             edge: Default::default(),
                         });
-                    } else if e.phase == TouchPhase::Ended {
-                        // A stationary hold must keep the complete word.
-                        s.touch().drag = None;
-                        cx.notify();
-                    } else {
-                        drag(s, e.position, e.phase, w, cx);
                     }
+                    drag(s, e.position, e.phase, w, cx);
                 });
             });
             w.on_mouse_event(move |e: &TouchDragEvent, phase, w, cx| {
