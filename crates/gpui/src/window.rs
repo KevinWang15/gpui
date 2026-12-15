@@ -7551,6 +7551,22 @@ impl Window {
         if !self.touch_prediction_enabled {
             event.predicted_position = None;
         }
+        if event.phase == crate::TouchPhase::Started
+            && let Some(pinch) = self.touch_gestures.offer_pinch(&event)
+            && !cx
+                .platform
+                .gestures()
+                .is_some_and(|g| g.native_recognizers().pinch)
+        {
+            self.dispatch_recognized_touch_gesture(pinch.start(), cx);
+            if self.default_prevented {
+                self.long_press_timer.take();
+                if let Some(cancel) = self.touch_gestures.claim_pinch(pinch) {
+                    self.dispatch_recognized_touch_gesture(cancel, cx);
+                }
+                return;
+            }
+        }
         let recognized_gestures = self.touch_gestures.handle_event(&event);
         if event.phase == crate::TouchPhase::Started
             && let Some(touch_drag) = self.touch_gestures.offer_touch_drag(event.id)
@@ -7587,6 +7603,12 @@ impl Window {
 
     fn dispatch_recognized_touch_gesture(&mut self, gesture: RecognizedTouchGesture, cx: &mut App) {
         match gesture {
+            RecognizedTouchGesture::Pinch(origin, event) => {
+                self.mouse_position = origin;
+                cx.propagate_event = true;
+                self.default_prevented = false;
+                self.dispatch_mouse_event(&event, cx);
+            }
             RecognizedTouchGesture::Scroll(scroll_wheel) => {
                 self.mouse_position = scroll_wheel.position;
                 cx.propagate_event = true;

@@ -439,6 +439,10 @@ impl Interactivity {
         self.pinch_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                    // Only a pinch listener can take over a one-finger pan.
+                    if event.phase == TouchPhase::Started && window.last_input_was_touch() {
+                        window.prevent_default();
+                    }
                     (listener)(event, window, cx);
                 }
             }));
