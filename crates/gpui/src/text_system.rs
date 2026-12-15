@@ -294,6 +294,26 @@ impl TextSystem {
         names
     }
 
+    /// Install the Playground's IBM Plex Sans and Lilex faces on platforms
+    /// without access to system fonts. Enable the `bundled-fonts` feature
+    /// and call this before opening the first window.
+    #[cfg(feature = "bundled-fonts")]
+    pub fn add_bundled_fonts(&self) -> Result<()> {
+        macro_rules! font {
+            ($name:literal) => {
+                Cow::Borrowed(include_bytes!(concat!("../../../assets/fonts/", $name)))
+            };
+        }
+        self.add_fonts(vec![
+            font!("ibm-plex-sans/IBMPlexSans-Regular.ttf"),
+            font!("ibm-plex-sans/IBMPlexSans-Italic.ttf"),
+            font!("ibm-plex-sans/IBMPlexSans-SemiBold.ttf"),
+            font!("ibm-plex-sans/IBMPlexSans-SemiBoldItalic.ttf"),
+            font!("lilex/Lilex-Regular.ttf"),
+            font!("lilex/Lilex-Bold.ttf"),
+        ])
+    }
+
     /// Add a font's data to the text system.
     ///
     /// Cached font resolution and line layouts are invalidated after installation.

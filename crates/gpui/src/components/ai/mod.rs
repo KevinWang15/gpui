@@ -17,7 +17,7 @@
 //!   grouped tool accordions, history, workspace files, auto-growing composer, and auto-scrolling).
 
 pub mod agent;
-pub mod answer_components;
+pub use super::answer_components;
 pub mod ask_ai;
 pub mod markdown;
 pub mod mcp;

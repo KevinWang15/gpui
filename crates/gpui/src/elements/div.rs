@@ -403,12 +403,12 @@ impl Interactivity {
     /// [`Window::with_scroll_container`]) as the div scroll containers do,
     /// and `listener` gets a scroll event only when this element is the one
     /// the gesture scrolls. `key` identifies it across frames; `can_scroll`
-    /// says whether it can still move for a pixel delta.
+    /// receives both the pixel delta and the original scroll event.
     /// The imperative API equivalent to [`InteractiveElement::custom_scroll`].
     pub fn custom_scroll(
         &mut self,
         key: impl std::hash::Hash,
-        can_scroll: impl Fn(Point<Pixels>) -> bool + 'static,
+        can_scroll: impl Fn(Point<Pixels>, &ScrollEvent) -> bool + 'static,
         listener: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
     ) {
         use std::hash::Hasher as _;
@@ -1141,7 +1141,7 @@ pub trait InteractiveElement: Sized {
     fn custom_scroll(
         mut self,
         key: impl std::hash::Hash,
-        can_scroll: impl Fn(Point<Pixels>) -> bool + 'static,
+        can_scroll: impl Fn(Point<Pixels>, &ScrollEvent) -> bool + 'static,
         listener: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.interactivity().custom_scroll(key, can_scroll, listener);
@@ -2308,7 +2308,7 @@ pub struct Interactivity {
     pub(crate) scroll_anchor: Option<ScrollAnchor>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     /// A scroll container that scrolls itself: its key and `can_scroll`.
-    pub(crate) custom_scroll: Option<(usize, Rc<dyn Fn(Point<Pixels>) -> bool>)>,
+    pub(crate) custom_scroll: Option<(usize, crate::window::ScrollPredicate)>,
     pub(crate) ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
     pub(crate) scrollbar_prepaint: Option<Box<crate::OverlayScrollbarPrepaint>>,
     pub(crate) group: Option<SharedString>,
@@ -2583,7 +2583,7 @@ impl Interactivity {
                                 match (self.scroll_offset.clone(), hitbox.clone()) {
                                     (None, Some(container)) if self.custom_scroll.is_some() => {
                                         let (key, can_scroll) = self.custom_scroll.clone().unwrap();
-                                        window.with_scroll_container(&container, key, move |d| can_scroll(d), |window| {
+                                        window.with_scroll_container(&container, key, move |d, e| can_scroll(d, e), |window| {
                                             f(&style, scroll_offset, hitbox, window, cx)
                                         })
                                     }
@@ -2592,7 +2592,7 @@ impl Interactivity {
                                         let overflow = style.overflow;
                                         let restrict = style.restrict_scroll_to_axis;
                                         let concurrent = style.allow_concurrent_scroll;
-                                        let can_scroll = move |delta: Point<Pixels>| {
+                                        let can_scroll = move |delta: Point<Pixels>, _: &ScrollEvent| {
                                             let d = scroll_axes_delta(delta, overflow, restrict, concurrent);
                                             let now = *offset.borrow();
                                             let clamp = |p: Point<Pixels>| {

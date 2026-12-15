@@ -3,7 +3,7 @@ use crate::events::{
     ClickState, EventListenerHandle, TouchIds, WebEventListeners, is_mac_platform,
 };
 use crate::ime_mirror::ImeMirror;
-use crate::platform::WebWindowLifecycle;
+use crate::platform::{TouchEmulation, WebWindowLifecycle};
 use crate::viewport::WebViewport;
 use std::sync::Arc;
 use std::{cell::Cell, cell::RefCell, rc::Rc};
@@ -59,6 +59,7 @@ pub(crate) struct WebWindowInner {
     pub(crate) has_device_pixel_support: bool,
     pub(crate) is_mac: bool,
     pub(crate) touch_input: bool,
+    pub(crate) emulate_touch: bool,
     pub(crate) state: RefCell<WebWindowMutableState>,
     pub(crate) callbacks: RefCell<WebWindowCallbacks>,
     pub(crate) click_state: RefCell<ClickState>,
@@ -151,6 +152,7 @@ impl WebWindow {
         browser_window: web_sys::Window,
         lifecycle: Rc<Cell<WebWindowLifecycle>>,
         active_window: Rc<RefCell<Option<AnyWindowHandle>>>,
+        touch_emulation: Option<TouchEmulation>,
     ) -> anyhow::Result<Self> {
         let document = browser_window
             .document()
@@ -171,13 +173,15 @@ impl WebWindow {
         };
         let renderer = WgpuRenderer::new_from_surface(context, surface, renderer_config)?;
 
-        let touch_input = browser_window
-            .match_media("(pointer: coarse)")
-            .ok()
-            .flatten()
-            .is_some_and(|query| query.matches());
+        let emulate_touch = touch_emulation.is_some();
+        let touch_input = emulate_touch
+            || browser_window
+                .match_media("(pointer: coarse)")
+                .ok()
+                .flatten()
+                .is_some_and(|query| query.matches());
+        let mut viewport = WebViewport::new(&document, touch_emulation.and_then(|e| e.keyboard))?;
         let ime_mirror = ImeMirror::new(&document, &body, touch_input)?;
-        let mut viewport = WebViewport::new(&document)?;
         viewport.update(&browser_window, &canvas)?;
 
         let display: Rc<dyn PlatformDisplay> = Rc::new(WebDisplay::new(browser_window.clone()));
@@ -213,6 +217,7 @@ impl WebWindow {
             has_device_pixel_support,
             is_mac,
             touch_input,
+            emulate_touch,
             state: RefCell::new(mutable_state),
             callbacks: RefCell::new(WebWindowCallbacks::default()),
             click_state: RefCell::new(ClickState::default()),

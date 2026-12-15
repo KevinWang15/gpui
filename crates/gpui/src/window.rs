@@ -1097,18 +1097,23 @@ pub(crate) struct DeferredDraw {
     accessed_entities: FxHashSet<EntityId>,
 }
 
+/// A scrollable child gets first refusal. An edge gesture can also restrict
+/// which inputs it accepts without intercepting a parent's wheel events.
+pub(crate) type ScrollPredicate = Rc<dyn Fn(Point<Pixels>, &crate::ScrollEvent) -> bool>;
+
 /// A scroll container in a frame (see [`Window::with_scroll_container`]).
 pub(crate) struct ScrollContainer {
     pub(crate) hitbox: HitboxId,
     /// Stable across frames.
     pub(crate) key: usize,
     /// Whether it can still move for this pixel delta.
-    pub(crate) can_scroll: Rc<dyn Fn(Point<Pixels>) -> bool>,
+    pub(crate) can_scroll: ScrollPredicate,
 }
 
 /// A scroll gesture latched to one container.
 struct ScrollLatch {
     key: usize,
+    source: crate::ScrollSource,
     last_event: Instant,
     position: Point<Pixels>,
 }
@@ -2193,7 +2198,7 @@ impl Window {
                     || high_rate_input;
                 if should_draw {
                     measure("frame duration", || {
-                        let started = std::time::Instant::now();
+                        let started = scheduler::Instant::now();
                         handle
                             .update(&mut cx, |_, window, cx| {
                                 #[cfg(feature = "profiler")]
@@ -6919,11 +6924,11 @@ impl Window {
     /// inside (not through elements merely behind it, so an overlay doesn't
     /// stop the page around it from scrolling). When a gesture starts, the
     /// innermost of those that can still move in the gesture's direction
-    /// takes it (`can_scroll`, given the pixel delta); the gesture then stays
+    /// takes it (`can_scroll`, given the pixel delta and the input event); the gesture stays
     /// latched to that container, even when the pointer moves over another
     /// scroll container or the latched one reaches its edge. A gesture ends
-    /// when a new touch begins, after a pause in scrolling, or when the
-    /// pointer moves between events after a short pause.
+    /// when a new touch begins. For wheel and trackpad events, a pause or
+    /// a change of pointer position after a short pause also ends the gesture.
     ///
     /// `key` identifies the container across frames (the address of its
     /// scroll state).
@@ -6931,7 +6936,7 @@ impl Window {
         &mut self,
         hitbox: &Hitbox,
         key: usize,
-        can_scroll: impl Fn(Point<Pixels>) -> bool + 'static,
+        can_scroll: impl Fn(Point<Pixels>, &crate::ScrollEvent) -> bool + 'static,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         self.invalidator.debug_assert_prepaint();
@@ -6958,9 +6963,12 @@ impl Window {
         if let Some(latch) = &mut self.scroll_latch {
             let idle = now.duration_since(latch.last_event);
             let moved = (event.position - latch.position).magnitude() > SCROLL_LATCH_MOVE.0 as f64;
-            let continues = event.touch_phase != crate::TouchPhase::Started
-                && idle < SCROLL_LATCH_IDLE
-                && !(moved && idle >= SCROLL_LATCH_MOVE_DELAY);
+            // A finger can pause before release. Unlike a wheel, it has an
+            // explicit start and stays at the gesture's original hit point.
+            let continues = event.source == latch.source
+                && event.touch_phase != crate::TouchPhase::Started
+                && (event.source == crate::ScrollSource::Touch
+                    || (idle < SCROLL_LATCH_IDLE && !(moved && idle >= SCROLL_LATCH_MOVE_DELAY)));
             if continues
                 && let Some(container) = frame.scroll_containers.iter().find(|c| c.key == latch.key)
             {
@@ -6985,10 +6993,11 @@ impl Window {
             let mut current = start;
             while let Some(id) = current {
                 if let Some(container) = frame.scroll_containers.iter().find(|c| c.hitbox == id)
-                    && (container.can_scroll)(delta)
+                    && (container.can_scroll)(delta, event)
                 {
                     self.scroll_latch = Some(ScrollLatch {
                         key: container.key,
+                        source: event.source,
                         last_event: now,
                         position: event.position,
                     });
@@ -7578,6 +7587,9 @@ impl Window {
                 self.mouse_position = scroll_wheel.position;
                 cx.propagate_event = true;
                 self.dispatch_mouse_event(&scroll_wheel, cx);
+                if scroll_wheel.touch_phase == crate::TouchPhase::Ended && self.default_prevented {
+                    self.touch_gestures.cancel_momentum();
+                }
             }
             RecognizedTouchGesture::Tap { down, up } => {
                 self.mouse_position = up.position;

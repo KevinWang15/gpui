@@ -52,7 +52,7 @@ use crate::{
     point, prelude::*, px, quad, size,
 };
 
-use super::ai::answer_components::{AnswerComponentRegistry, split_open_component};
+use super::answer_components::{AnswerComponentRegistry, split_open_component};
 use super::button::{Button, ButtonVariant};
 use super::context_menu::popup_menu;
 use super::input::{clamp_char_boundary, is_word_char};

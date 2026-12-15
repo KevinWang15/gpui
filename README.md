@@ -2,7 +2,7 @@
 
 A batteries-included fork of Zed's GPU-accelerated Rust UI framework ([`zed-industries/zed/crates/gpui`](https://github.com/zed-industries/zed/tree/main/crates/gpui), forked from [`4e161e7`](https://github.com/zed-industries/zed/tree/4e161e70b5c02b0f63a50beb6937f9cd249c1678/crates/gpui)).
 
-Upstream GPUI gives you a fast hybrid immediate/retained GPU rendering engine. **This fork builds a complete desktop application platform on top of it** — adding a 90+ component design system, 2,092 bundled Lucide icons, single-pass GPU shader view transitions, Dual-Kawase backdrop blur & optical `LiquidGlass`, composable analytics charts, a pure-Rust BYOK AI & MCP suite, a 2D freeform canvas editor, native OS app-builder primitives (tray, global hotkeys, frameless translucent windows, native dialogs & toasts), and a 16-page interactive developer playground.
+Upstream GPUI gives you a fast hybrid immediate/retained GPU rendering engine. **This fork builds a complete desktop application platform on top of it** — adding a 90+ component design system, 2,092 bundled Lucide icons, single-pass GPU shader view transitions, Dual-Kawase backdrop blur & optical `LiquidGlass`, composable analytics charts, a pure-Rust BYOK AI & MCP suite, a 2D freeform canvas editor, native OS app-builder primitives (tray, global hotkeys, frameless translucent windows, native dialogs & toasts), and a 17-page interactive developer playground.
 
 | | |
 |---|---|
@@ -19,7 +19,7 @@ All twelve GIFs above are recorded directly from the real `gpui_playground` app 
 
 ## Meet the Interactive Playground (`gpui_playground`)
 
-The fastest way to explore everything this fork adds is the bundled **GPUI Playground** — a 16-page native desktop workbench in [`crates/gpui_playground`](crates/gpui_playground):
+The fastest way to explore everything this fork adds is the bundled **GPUI Playground** — a 17-page native desktop workbench in [`crates/gpui_playground`](crates/gpui_playground):
 
 ```sh
 cargo run -p gpui_playground
@@ -30,6 +30,7 @@ cargo run -p gpui_playground -- --page=analytics --theme=dark --accent=emerald
 
 Every page combines live interactive sandboxes with:
 
+- **Mobile** — run `cargo run -p gpui_playground -- --page=mobile` to try pull-to-refresh with a mouse or touch. The [mobile module](crates/gpui/src/components/mobile) groups touch-first components under `gpui::components::mobile`. Shared controls stay in `gpui::components`.
 - **Props inspectors & live Rust codegen** — toggle variants, sizes, blur radii, or chart modes and copy the exact GPUI Rust snippet with one click.
 - **Top-bar theming & shader switcher** — switch among 7 brand accents, cycle all 9 GPU shader view transitions (`FX: ...`), and flip Light / System / Dark from the exact pointer click origin.
 - **Live GPUI Event Inspector** — collapsible bottom drawer streaming live component events (`Events` button) plus a `⌘K` / `Ctrl+K` `CommandPalette` for instant fuzzy navigation.
@@ -59,6 +60,8 @@ Enabled by default via the `components` Cargo feature (disable with `default-fea
   - **Data, Typography & Feedback**: `Tree` (cascading tri-state checkboxes + live search), `Table` (sortable, multi-select, expandable rows, sticky header), `VirtualTable` (10k+ rows via `uniform_list`), `List` & `VirtualList`, virtualized `SelectableText` (selection, shortcuts & context menu), `Descriptions`, `Timeline`, `Heading`, `Text`, `EditableText`, `TruncatedText`, `CodeBlock`, `Button` (7 variants, 5 sizes, loading, pill, icon-only), `ButtonGroup`, `CopyButton`, `FloatButton`/`FloatButtonGroup`, `ProgressBar`, `ProgressRing`, `Skeleton`, `Alert`, `Badge`, `Avatar`/`AvatarGroup`, `EmptyState`, `ResultView`, `Watermark`, and pure-Rust ISO/IEC 18004 `QRCode`.
   - **Overlays & Menus**: `CommandPalette` (`⌘K` + standalone Spotlight mode with `quick_slots`, `CommandAction` & camelCase/acronym `fuzzy_match_detailed`), `Drawer`, `Dialog` & `DialogWindow`, `ToastHost` & `NativeToastManager`, `Popover`, `DropdownMenu`, `ContextMenu` & window-anchored `PopupMenu`, `Popconfirm`, `Tour` spotlight walkthrough, `ImagePreview` (GPU-blurred zoom/rotate lightbox), and `Tooltip`.
 
+For a browser simulator, call `WebPlatform::with_touch_emulation` with an optional keyboard overlay. Enable `bundled-fonts` and call `cx.text_system().add_bundled_fonts()?` to use the same fonts as the Playground. Custom scroll predicates in 0.3 receive the pixel delta and the original event, for example `|delta, event| event.source == ScrollSource::Touch && delta.y > px(0.)`.
+
 See [docs/complete-component-catalog.md](docs/complete-component-catalog.md) and [docs/interactive-and-loading-components.md](docs/interactive-and-loading-components.md).
 
 ### 3. Composable Analytics, Charts & Faceted Filtering
@@ -67,6 +70,8 @@ See [docs/complete-component-catalog.md](docs/complete-component-catalog.md) and
 - **Dashboard Primitives**: `ChartCard` (interactive legend toggles + collapsible data table), `Sparkline` (`Area`, `Line`, `Bars` + haloed baseline), `GroupedSparkline`, `BreakdownList` (ratio mode, spring widths, click-to-filter), `StatGroup`/`StatItem`/`StatDelta`, compound `TimeRangePicker` (`Quick Select`, `CalendarGrid`, steppers & zoom-out), and structured faceted `FilterBar` (`=`, `!=`, `is one of` with virtualized popovers & live counts). See [docs/charts-and-analytics.md](docs/charts-and-analytics.md).
 
 ### 4. Pure-Rust BYOK AI Suite (`gpui::components::ai`)
+
+Since 0.3, the native agent runtime uses the default-enabled `ai` feature. If you disable default features, request `ai` for the assistant or just `components` for widgets, Markdown and inline answers. The latter also works on WebAssembly.
 
 - **`AskAi` & Live Editor `Build with AI`**: Powered by **`rig-core`**, **`rig-agent`**, and the official **`rmcp`** (`rig-rmcp`) SDK. Supports **OpenAI Responses API**, **Anthropic Messages**, **Google Gemini**, **OpenAI-compatible Chat Completions** (Ollama, vLLM, DeepSeek, OpenRouter, custom enterprise gateways with extra CA certs), and offline `SimulatedModel`.
 - **Foreground Live Editor Tools & MCP**: Attach `Build with AI` (`AskAiState::build_with_ai` + non-blocking draggable `build_with_ai_overlay`) directly over any GPUI editor via `AppTool::for_entity` / `AppTool::async_for_entity` and `context_provider` so the agent inspects, edits, and visually verifies live state while you keep working behind it. Connect external **Streamable HTTP** or native **Stdio** MCP servers, paste multimodal images, branch conversations (`< 2 / 3 >`), and manage per-conversation workspace files.
@@ -193,7 +198,7 @@ Measured in `--release` on Linux (x86_64, Lavapipe software Vulkan for headless 
 ## Development, Tests & Demo Recordings
 
 ```sh
-# Launch the 16-page interactive developer playground
+# Launch the 17-page interactive developer playground
 cargo run -p gpui_playground
 
 # Run component, icon, WGSL shader, and playground tests

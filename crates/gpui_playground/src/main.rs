@@ -7,8 +7,6 @@ mod code_box;
 mod pages;
 mod state;
 
-use std::borrow::Cow;
-
 use gpui::components::*;
 use gpui::icons::{Icon, IconSize, LucideAssetSource, LucideIcon};
 use gpui::{
@@ -21,30 +19,6 @@ use crate::accent::AccentPreset;
 use crate::state::{Page, PlaygroundApp};
 
 actions!(playground, [Quit, FocusSearch]);
-
-fn load_bundled_fonts(cx: &mut App) {
-    let fonts: Vec<Cow<'static, [u8]>> = vec![
-        Cow::Borrowed(include_bytes!(
-            "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf"
-        )),
-        Cow::Borrowed(include_bytes!(
-            "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-Italic.ttf"
-        )),
-        Cow::Borrowed(include_bytes!(
-            "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBold.ttf"
-        )),
-        Cow::Borrowed(include_bytes!(
-            "../../../assets/fonts/ibm-plex-sans/IBMPlexSans-SemiBoldItalic.ttf"
-        )),
-        Cow::Borrowed(include_bytes!(
-            "../../../assets/fonts/lilex/Lilex-Regular.ttf"
-        )),
-        Cow::Borrowed(include_bytes!(
-            "../../../assets/fonts/lilex/Lilex-Bold.ttf"
-        )),
-    ];
-    let _ = cx.text_system().add_fonts(fonts);
-}
 
 impl Render for PlaygroundApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -61,6 +35,7 @@ impl Render for PlaygroundApp {
             Page::Overview => pages::overview::render(self, cx).into_any_element(),
             Page::AiComponents => pages::ai_assistant::render(self, cx).into_any_element(),
             Page::NativeDesktop => pages::native_desktop::render(self, cx).into_any_element(),
+            Page::Mobile => pages::mobile::render(self, cx).into_any_element(),
             Page::InteractiveBlur => pages::interactive_blur::render(self, cx).into_any_element(),
             Page::DataTrees => pages::data_trees::render(self, cx).into_any_element(),
             Page::PickersForms => pages::pickers_forms::render(self, cx).into_any_element(),
@@ -86,6 +61,7 @@ impl Render for PlaygroundApp {
             (Page::MediaExtras, LucideIcon::WandSparkles, Some("10")),
             (Page::Analytics, LucideIcon::ChartColumnStacked, Some("10")),
             (Page::NativeDesktop, LucideIcon::AppWindow, Some("11")),
+            (Page::Mobile, LucideIcon::Smartphone, Some("1")),
             (Page::Buttons, LucideIcon::MousePointerClick, Some("3")),
             (Page::Inputs, LucideIcon::TextCursorInput, Some("5")),
             (Page::Controls, LucideIcon::ToggleRight, Some("4")),
@@ -331,7 +307,7 @@ impl Render for PlaygroundApp {
                                                         .child("Commands"),
                                                 ),
                                         )
-                                        .child(badge("v0.2.3").color(BadgeColor::Gray)),
+                                        .child(badge("v0.3.0").color(BadgeColor::Gray)),
                                 )
                                 .child(comp_group)
                                 .child(assets_group),
@@ -718,7 +694,9 @@ fn main() {
     application()
         .with_assets(LucideAssetSource::new())
         .run(move |cx: &mut App| {
-            load_bundled_fonts(cx);
+            cx.text_system()
+                .add_bundled_fonts()
+                .expect("load playground fonts");
             init_components(cx);
 
             if launch.theme.is_some() || launch.accent.is_some() {
@@ -800,6 +778,7 @@ mod tests {
             Page::Overview,
             Page::AiComponents,
             Page::NativeDesktop,
+            Page::Mobile,
             Page::InteractiveBlur,
             Page::DataTrees,
             Page::PickersForms,

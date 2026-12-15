@@ -5,7 +5,9 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use scheduler::Instant;
 
 use crate::{
     App, BorderStyle, Bounds, ClickEvent, Corners, Edges, ElementId, FontWeight, IntoElement, KeyDownEvent,

@@ -2311,7 +2311,7 @@ fn render_textbox_backing<S: TextBoxBacking>(
                             {
                                 // Scrolls itself; can it still move this way?
                                 let extent = scroll_extent;
-                                move |delta: crate::Point<Pixels>| {
+                                move |delta: crate::Point<Pixels>, _: &crate::ScrollEvent| {
                                     let (y, max) = extent.get();
                                     (delta.y > px(0.) && y > px(0.))
                                         || (delta.y < px(0.) && y < max)

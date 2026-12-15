@@ -8,7 +8,7 @@
 //!   maximize/close buttons, and optional `footer(...)`.
 //! - **Custom chrome** (`.show_header(false)`): renders the rounded elevated shell, 8-way resize
 //!   handles, pointer capture, scrim, and Escape handling around a custom full-bleed child (used
-//!   by [`AskAiOverlay`](super::ai::AskAiOverlay) and [`build_with_ai_overlay`](super::ai::build_with_ai_overlay)).
+//!   by `AskAiOverlay` and `build_with_ai_overlay`).
 
 use std::rc::Rc;
 

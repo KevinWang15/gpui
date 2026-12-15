@@ -12,9 +12,9 @@ workspace = true
 [dependencies]
 anyhow = { workspace = true }
 async-channel = { workspace = true }
-gpui = { workspace = true, features = ["components", "lucide"] }
+gpui = { workspace = true, features = ["ai", "bundled-fonts"] }
 gpui_platform = { workspace = true, features = ["font-kit", "wayland", "x11"] }
 serde_json = { workspace = true }
 
 [dev-dependencies]
-gpui = { workspace = true, features = ["components", "lucide", "test-support"] }
+gpui = { workspace = true, features = ["test-support"] }

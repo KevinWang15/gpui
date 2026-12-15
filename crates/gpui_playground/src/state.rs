@@ -27,6 +27,7 @@ pub enum Page {
     Overview,
     AiComponents,
     NativeDesktop,
+    Mobile,
     InteractiveBlur,
     DataTrees,
     PickersForms,
@@ -48,6 +49,7 @@ impl Page {
             Self::Overview => "Overview",
             Self::AiComponents => "AI Components",
             Self::NativeDesktop => "Desktop & Windows",
+            Self::Mobile => "Mobile",
             Self::InteractiveBlur => "Interactive & Blur",
             Self::DataTrees => "Trees, Lists & Tables",
             Self::PickersForms => "Pickers, Dropzone & Forms",
@@ -68,6 +70,7 @@ impl Page {
         match slug.trim().to_ascii_lowercase().as_str() {
             "overview" | "home" => Some(Self::Overview),
             "ai" | "ai-components" | "ai_components" => Some(Self::AiComponents),
+            "mobile" | "pull-to-refresh" => Some(Self::Mobile),
             "desktop" | "native" | "native-desktop" | "windows" => Some(Self::NativeDesktop),
             "blur" | "interactive" | "interactive-blur" | "liquid-glass" => {
                 Some(Self::InteractiveBlur)
@@ -94,6 +97,7 @@ impl Page {
             Self::AiComponents => {
                 "ai ask build byok llm openai anthropic gemini ollama mcp tool agent loop markdown answer components chat assistant"
             }
+            Self::Mobile => "mobile touch gestures pull to refresh pulltorefresh phone android ios",
             Self::NativeDesktop => {
                 "native windows desktop app builder spotlight alfred launcher floating frosted glass pane tray global hotkey shortcut recorder autostart launch login detached tooltip titlebar statusbar keyhint confirm button compact stepper status indicator activity badge bell ring spin idle unknown trend badge string list swatch popover toolbar simulated backdrop"
             }
@@ -166,6 +170,7 @@ pub enum TableSortCol {
 /// Root state for the GPUI Component Playground.
 pub struct PlaygroundApp {
     pub page: Page,
+    pub mobile: crate::pages::mobile::MobileDemo,
     pub accent: AccentPreset,
     pub theme_transition_style: ThemeTransitionStyle,
     pub comp_transition_style: TransitionStyle,
@@ -1646,6 +1651,11 @@ impl PlaygroundApp {
                 .icon(LucideIcon::Sparkles)
                 .shortcut(&["G", "I"])
                 .keywords("blur spin loading drawer split rating copy otp stepper"),
+            CommandItem::new("nav-mobile", Page::Mobile.title())
+                .group("Navigation")
+                .subtitle("Pull to refresh and touch gestures")
+                .icon(LucideIcon::Smartphone)
+                .keywords(Page::Mobile.keywords()),
             CommandItem::new("nav-native-desktop", "Desktop & Windows")
                 .group("Navigation")
                 .subtitle("Floating popups, standalone launcher, hotkeys, tray & window chrome")
@@ -1729,6 +1739,7 @@ impl PlaygroundApp {
                     this.log_event("CommandPalette", format!("Execute(\"{id}\")"), cx);
                     match id.as_ref() {
                         "nav-native-desktop" => this.page = Page::NativeDesktop,
+                        "nav-mobile" => this.page = Page::Mobile,
                         "nav-interactive" => this.page = Page::InteractiveBlur,
                         "nav-data-trees" => this.page = Page::DataTrees,
                         "nav-pickers-forms" => this.page = Page::PickersForms,
@@ -3370,6 +3381,7 @@ impl PlaygroundApp {
 
         let mut app = Self {
             page: Page::InteractiveBlur,
+            mobile: Default::default(),
             accent: AccentPreset::Indigo,
             theme_transition_style: ThemeTransitionStyle::ChromaticWarp,
             comp_transition_style: TransitionStyle::PrismaticBlob,

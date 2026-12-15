@@ -39,6 +39,7 @@ pub struct WebPlatform {
     active_display: Rc<dyn PlatformDisplay>,
     callbacks: RefCell<WebPlatformCallbacks>,
     backend_preference: WebBackendPreference,
+    touch_emulation: Option<TouchEmulation>,
     wgpu_context: Rc<RefCell<Option<WgpuContext>>>,
     prepared_window: Rc<RefCell<Option<PreparedWebWindow>>>,
     window_lifecycle: Rc<Cell<WebWindowLifecycle>>,
@@ -46,6 +47,11 @@ pub struct WebPlatform {
     last_cursor_css: Rc<Cell<&'static str>>,
     gestures: Rc<WebGestures>,
     _cursor_restore_listeners: Vec<EventListenerHandle>,
+}
+
+#[derive(Clone)]
+pub(crate) struct TouchEmulation {
+    pub(crate) keyboard: Option<web_sys::Element>,
 }
 
 /// Gesture feel for the browser, chosen so touch scrolling matches the host
@@ -203,6 +209,7 @@ impl WebPlatform {
             active_display,
             callbacks: RefCell::new(WebPlatformCallbacks::default()),
             backend_preference,
+            touch_emulation: None,
             wgpu_context: Rc::new(RefCell::new(None)),
             prepared_window: Rc::new(RefCell::new(None)),
             window_lifecycle: Rc::new(Cell::new(WebWindowLifecycle::Available)),
@@ -211,6 +218,15 @@ impl WebPlatform {
             gestures,
             _cursor_restore_listeners: cursor_restore_listeners,
         }
+    }
+
+    /// Route primary mouse drags through GPUI's touch recognizer for phone
+    /// previews. Hover, wheel and secondary clicks retain their usual behavior.
+    /// An optional bottom-aligned keyboard overlay supplies the IME inset.
+    /// Its height should be zero while hidden.
+    pub fn with_touch_emulation(mut self, keyboard: Option<web_sys::Element>) -> Self {
+        self.touch_emulation = Some(TouchEmulation { keyboard });
+        self
     }
 
     /// Returns an HTTP client that runs browser Fetch operations on this platform's main thread.
@@ -431,6 +447,7 @@ impl Platform for WebPlatform {
             self.browser_window.clone(),
             self.window_lifecycle.clone(),
             self.active_window.clone(),
+            self.touch_emulation.clone(),
         );
         match window {
             Ok(window) => {

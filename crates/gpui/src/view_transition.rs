@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+use scheduler::Instant;
 
 use crate::{Bounds, Corners, DevicePixels, Pixels, Point, Rgba, ScaledPixels, Size, point, px};
 

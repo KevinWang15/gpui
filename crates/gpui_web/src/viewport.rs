@@ -9,16 +9,21 @@ use wasm_bindgen::JsCast;
 
 pub(crate) struct WebViewport {
     safe_area_probes: [web_sys::HtmlElement; 4],
+    keyboard: Option<web_sys::Element>,
     pub(crate) visible_bounds: Bounds<Pixels>,
     pub(crate) insets: WindowInsets,
 }
 
 impl WebViewport {
-    pub(crate) fn new(document: &web_sys::Document) -> anyhow::Result<Self> {
+    pub(crate) fn new(
+        document: &web_sys::Document,
+        keyboard: Option<web_sys::Element>,
+    ) -> anyhow::Result<Self> {
         let [top, right, bottom, left] =
             ["top", "right", "bottom", "left"].map(|edge| safe_area_probe(document, edge));
         let viewport = Self {
             safe_area_probes: [top?, right?, bottom?, left?],
+            keyboard,
             visible_bounds: Bounds::default(),
             insets: WindowInsets::default(),
         };
@@ -37,6 +42,9 @@ impl WebViewport {
         // total inset, and therefore a single combined probe's size, is unchanged.
         for probe in &self.safe_area_probes {
             observer.observe(probe);
+        }
+        if let Some(keyboard) = &self.keyboard {
+            observer.observe(keyboard);
         }
     }
 
@@ -85,10 +93,13 @@ impl WebViewport {
             bottom: px((canvas_bounds.bottom() - layout_height + bottom).max(0.) as f32),
             left: px((left - canvas_bounds.left()).max(0.) as f32),
         };
-        let insets = WindowInsets {
+        let mut insets = WindowInsets {
             safe_area,
             ..WindowInsets::default()
         };
+        if let Some(keyboard) = &self.keyboard {
+            insets.ime.bottom = px(keyboard.get_bounding_client_rect().height() as f32);
+        }
         let changed = self.visible_bounds != visible_bounds || self.insets != insets;
         self.visible_bounds = visible_bounds;
         self.insets = insets;

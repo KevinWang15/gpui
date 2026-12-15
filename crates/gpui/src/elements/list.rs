@@ -1604,7 +1604,7 @@ impl Element for List {
         let extent = Rc::new(std::cell::Cell::new((false, false)));
         let can_scroll = {
             let extent = extent.clone();
-            move |delta: Point<Pixels>| {
+            move |delta: Point<Pixels>, _: &crate::ScrollEvent| {
                 let (up, down) = extent.get();
                 (delta.y > px(0.) && up) || (delta.y < px(0.) && down)
             }

@@ -10,8 +10,10 @@
 
 pub mod accordion;
 pub mod activity_badge;
+#[cfg(all(feature = "ai", not(target_family = "wasm")))]
 pub mod ai;
 pub mod alert;
+pub mod answer_components;
 pub mod app_controls;
 pub mod avatar;
 pub mod badge;
@@ -58,6 +60,7 @@ pub mod list;
 pub mod loading_overlay;
 pub mod markdown;
 pub mod menu;
+pub mod mobile;
 pub mod navigation;
 pub mod number_input;
 pub mod palette;
@@ -94,21 +97,25 @@ pub mod window_chrome;
 
 pub use accordion::{Accordion, Disclosure, accordion, disclosure};
 pub use activity_badge::{ActivityBadge, ActivityState, activity_badge};
+#[cfg(all(feature = "ai", not(target_family = "wasm")))]
 pub use ai::{
     AgentEvent, AgentLimits, AgentRunConfig, AiActivity, AiAssistantMode, AiConnection,
     AiConnectionRegistry, AiContextProvider, AiImageRef, AiImageStore, AiMessage, AiMessagePart,
-    AiMessageStatus, AiRole, AiTokenUsage, AnswerComponentRegistry, AnswerComponentSpec, AppTool,
+    AiMessageStatus, AiRole, AiTokenUsage, AppTool,
     AppToolHandler, AskAi, AskAiEvent, AskAiOverlay, AskAiPage, AskAiState, AskAiSuggestion,
     BranchInfo, BuiltinScriptRunner, ClientTool, Conversation, ConversationWorkspace, ImageLimits,
     LocalCompletionEvent, LocalCompletionHandler, McpClient, McpServerConfig,
     McpTransport, ProviderField, ProviderFieldKind, ProviderPreset, ProviderProtocol,
     ProviderValues, RigCompletionModel, ScriptOutcome, SimulatedModel, StoredConnection,
     StoredConversations, ToolCallStatus, ToolDefinition, WorkspaceFileInfo, WorkspaceLimits,
-    WorkspaceScriptRunner, answer_component_instructions, ask_ai, ask_ai_overlay,
-    build_completion_model, build_with_ai_overlay, default_answer_components, default_providers,
+    WorkspaceScriptRunner, ask_ai, ask_ai_overlay,
+    build_completion_model, build_with_ai_overlay, default_providers,
     local_completion_model, simulated_provider,
 };
 pub use alert::{Alert, AlertVariant, alert};
+pub use answer_components::{
+    AnswerComponentRegistry, AnswerComponentSpec, answer_component_instructions, default_answer_components,
+};
 pub use app_controls::{
     ColorSwatchPopover, CompactStepper, ConfirmButton, ConfirmButtonEvent, ConfirmButtonState,
     FloatingToolbar, LazyElement, SimulatedBackdrop, SimulatedBackdropKind, StatusIndicator,

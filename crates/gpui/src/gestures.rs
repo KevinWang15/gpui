@@ -1023,6 +1023,10 @@ impl TouchGestureRecognizer {
         };
     }
 
+    pub(crate) fn cancel_momentum(&mut self) {
+        self.momentum = None;
+    }
+
     pub(crate) fn has_momentum(&self) -> bool {
         self.momentum.is_some()
     }

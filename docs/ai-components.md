@@ -2,6 +2,8 @@
 
 Pure-Rust Bring-Your-Own-Key (BYOK) AI components powered by **`rig-core` + `rig-agent` + `rmcp` (`rig-rmcp`)**, with a foreground live-editor `AppTool` bridge, Markdown renderer, and generative Answer Components built natively on GPUI.
 
+The native `ai` feature is enabled by default. With default features disabled, enable `ai` for the agent runtime. The `components` feature alone includes Markdown and inline answer widgets on native and WebAssembly.
+
 ## Architecture
 
 | Module | Responsibility |

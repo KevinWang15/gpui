@@ -234,13 +234,29 @@ impl WebWindowInner {
         changed
     }
 
+    // Touch emulation treats a primary mouse press as a finger. Keep the
+    // same pointer on the touch path until release or cancellation, including
+    // moves outside the canvas. Hover, wheel and other buttons stay native.
+    fn is_touch_pointer(&self, event: &web_sys::PointerEvent) -> bool {
+        match event.pointer_type().as_str() {
+            "touch" => true,
+            "mouse" if self.emulate_touch => {
+                if event.type_() == "pointerdown" {
+                    event.button() == 0
+                } else {
+                    self.touch_ids.borrow().active(event.pointer_id()).is_some()
+                }
+            }
+            _ => false,
+        }
+    }
+
     fn register_pointer_down(self: &Rc<Self>) -> EventListenerHandle {
         let this = Rc::clone(self);
         self.listen("pointerdown", move |event: JsValue| {
             let event: web_sys::PointerEvent = event.unchecked_into();
             event.prevent_default();
 
-            let pointer_type = event.pointer_type();
             let position = pointer_position_in_element(&event);
             this.gesture_start_visual_viewport_height
                 .set(this.visual_viewport_height());
@@ -251,7 +267,7 @@ impl WebWindowInner {
             // stuck. The capture is released implicitly on pointerup.
             this.canvas.set_pointer_capture(event.pointer_id()).ok();
 
-            if pointer_type == "touch" {
+            if this.is_touch_pointer(&event) {
                 // Android can reopen a manually dismissed keyboard on the
                 // next touch even without another focus() call. Disarm the
                 // still-focused mirror before the browser handles that
@@ -326,7 +342,7 @@ impl WebWindowInner {
 
             let position = pointer_position_in_element(&event);
 
-            if event.pointer_type() == "touch" {
+            if this.is_touch_pointer(&event) {
                 let Some(touch_id) = this.touch_ids.borrow_mut().end(event.pointer_id()) else {
                     return;
                 };
@@ -444,7 +460,7 @@ impl WebWindowInner {
         let this = Rc::clone(self);
         self.listen("pointercancel", move |event: JsValue| {
             let event: web_sys::PointerEvent = event.unchecked_into();
-            if event.pointer_type() == "touch" {
+            if this.is_touch_pointer(&event) {
                 let Some(touch_id) = this.touch_ids.borrow_mut().end(event.pointer_id()) else {
                     return;
                 };
@@ -564,7 +580,7 @@ impl WebWindowInner {
 
             let position = pointer_position_in_element(&event);
 
-            if event.pointer_type() == "touch" {
+            if this.is_touch_pointer(&event) {
                 let Some(touch_id) = this.touch_ids.borrow().active(event.pointer_id()) else {
                     return;
                 };
