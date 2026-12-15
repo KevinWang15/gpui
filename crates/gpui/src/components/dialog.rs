@@ -317,6 +317,7 @@ impl RenderOnce for Dialog {
         let theme = cx.theme();
         let on_close_backdrop = self.on_close.clone();
         let on_close_btn = self.on_close.clone();
+        let on_back = self.on_close.clone();
         let on_close_key = self.on_close;
 
         let mut panel = div()
@@ -327,6 +328,7 @@ impl RenderOnce for Dialog {
             .flex_col()
             .w(self.size.width())
             .max_w_full()
+            .max_h_full()
             .rounded(theme.radius_xl)
             .bg(theme.popover)
             .text_color(theme.popover_foreground)
@@ -334,6 +336,8 @@ impl RenderOnce for Dialog {
             .border_color(theme.border)
             .shadow_2xl()
             .overflow_hidden()
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(|_: &ClickEvent, _, cx| cx.stop_propagation());
 
@@ -357,6 +361,7 @@ impl RenderOnce for Dialog {
                     .flex()
                     .flex_col()
                     .gap(px(12.))
+                    .flex_shrink_0()
                     .px(px(20.))
                     .py(px(12.))
                     .children(self.children),
@@ -368,6 +373,8 @@ impl RenderOnce for Dialog {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
+                    .flex_shrink_0()
                     .items_center()
                     .justify_end()
                     .gap(px(8.))
@@ -405,6 +412,13 @@ impl RenderOnce for Dialog {
             .when(self.dismiss_on_backdrop, |el| {
                 el.when_some(on_close_backdrop, |el, cb| {
                     el.on_click(move |_, window, cx| cb(&(), window, cx))
+                })
+            })
+            .when_some(on_back, |el, cb| {
+                el.on_back_gesture(move |event, window, cx| {
+                    if event.phase == crate::BackGesturePhase::Committed {
+                        cb(&(), window, cx);
+                    }
                 })
             })
             .when_some(on_close_key, |el, cb| {

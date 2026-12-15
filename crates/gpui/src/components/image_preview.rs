@@ -384,8 +384,8 @@ impl Render for ImagePreviewState {
 
             // Size viewport clip box dynamically from window size while letting the zoomed canvas
             // expand smoothly all the way up to 300% inside a scrollable stage.
-            let max_stage_w = (vp.width.0 - 156.0).max(200.0);
-            let max_stage_h = (vp.height.0 - 176.0).max(160.0);
+            let max_stage_w = (vp.width.0 - 156.0).max(1.0);
+            let max_stage_h = (vp.height.0 - 176.0).max(1.0);
             let fit_w = 520.0_f32.min(max_stage_w);
             let fit_h = 340.0_f32.min(max_stage_h);
             let zoomed_w = fit_w * self.zoom;
@@ -424,6 +424,11 @@ impl Render for ImagePreviewState {
                     // Modal: Tab stays inside.
                     .focus_trap()
                     .on_key_down(cx.listener(Self::on_key_down))
+                    .on_back_gesture(cx.listener(|this, ev: &crate::BackGestureEvent, w, cx| {
+                        if ev.phase == crate::BackGesturePhase::Committed {
+                            this.close_in(w, cx);
+                        }
+                    }))
                     .w(vp.width)
                     .h(vp.height)
                     .bg(scrim)
@@ -522,6 +527,17 @@ impl Render for ImagePreviewState {
                             .child(
                                 div()
                                     .id(("lb-stage-scroll", entity_id))
+                                    .on_pinch(cx.listener(|this, ev: &crate::PinchEvent, w, cx| {
+                                        this.adjust_zoom(this.zoom * ev.delta, cx);
+                                        w.prevent_default();
+                                        cx.stop_propagation();
+                                    }))
+                                    .on_click(cx.listener(|this, ev: &crate::ClickEvent, _, cx| {
+                                        if ev.click_count() == 2 {
+                                            let next = if this.zoom > 1.0 { 1.0 } else { 2.0 };
+                                            this.adjust_zoom(next - this.zoom, cx);
+                                        }
+                                    }))
                                     .max_w(px(max_stage_w))
                                     .max_h(px(max_stage_h))
                                     .overflow_scroll()

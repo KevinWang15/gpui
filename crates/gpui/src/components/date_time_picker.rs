@@ -296,6 +296,9 @@ impl Render for DatePickerState {
 
             let panel = div()
                 .id(("dp-popover", entity_id))
+                .max_h((window.fully_visible_bounds().size.height - px(16.)).max(px(0.)))
+                .overflow_y_scroll()
+                .restrict_scroll_to_axis()
                 .occlude()
                 .flex()
                 .flex_col()
@@ -1183,6 +1186,9 @@ impl Render for TimePickerState {
 
             let panel = div()
                 .id(("tp-popover", entity_id))
+                .max_h((window.fully_visible_bounds().size.height - px(16.)).max(px(0.)))
+                .overflow_y_scroll()
+                .restrict_scroll_to_axis()
                 .occlude()
                 .flex()
                 .flex_col()

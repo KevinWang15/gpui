@@ -154,7 +154,7 @@ impl ToastItem {
     }
 }
 
-fn toast_accent(variant: ToastVariant, theme: &Theme) -> (Hsla, LucideIcon, bool) {
+pub(super) fn toast_accent(variant: ToastVariant, theme: &Theme) -> (Hsla, LucideIcon, bool) {
     match variant {
         ToastVariant::Info => (theme.info, LucideIcon::Info, false),
         ToastVariant::Success => (theme.success, LucideIcon::CircleCheck, false),

@@ -7,19 +7,13 @@ use std::rc::Rc;
 use smallvec::SmallVec;
 
 use crate::{
-    Animation, AnimationExt, AnyElement, App, ElementId, FocusHandle, FontWeight, IntoElement,
+    Animation, AnimationExt, AnyElement, App, ElementId, FontWeight, IntoElement,
     KeyDownEvent, MouseButton, ParentElement, Pixels, RenderOnce, SharedString, StyleRefinement,
     Styled, Window, anchored, deferred, div, ease_out_quint, point, prelude::*, px,
 };
 use crate::icons::{Icon, IconSize, LucideIcon};
 
 use super::theme::{ANIM_NORMAL, ActiveTheme};
-
-struct DrawerFocusState {
-    focus_handle: FocusHandle,
-    previous_focus: Option<FocusHandle>,
-    was_open: bool,
-}
 
 /// Edge from which a [`Drawer`] slides into the window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -184,44 +178,8 @@ impl Styled for Drawer {
 
 impl RenderOnce for Drawer {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let focus_state = window.use_keyed_state(
-            (self.id.clone(), "drawer-focus"),
-            cx,
-            |_, cx| DrawerFocusState {
-                focus_handle: cx.focus_handle(),
-                previous_focus: None,
-                was_open: false,
-            },
-        );
-        let (focus_handle, just_opened, just_closed) = {
-            let st = focus_state.read(cx);
-            (
-                st.focus_handle.clone(),
-                self.open && !st.was_open,
-                !self.open && st.was_open,
-            )
-        };
-        if just_opened {
-            let prev = window.focused(cx);
-            focus_state.update(cx, |s, _| {
-                s.previous_focus = prev;
-                s.was_open = true;
-            });
-            window.focus(&focus_handle, cx);
-        } else if just_closed {
-            let prev = focus_state.update(cx, |s, _| {
-                s.was_open = false;
-                s.previous_focus.take()
-            });
-            if focus_handle.contains_focused(window, cx) || window.focused(cx).is_none() {
-                if let Some(prev) = prev {
-                    window.focus(&prev, cx);
-                } else {
-                    window.blur(cx);
-                }
-            }
-        }
-
+        let focus_handle =
+            super::focus::modal_focus((self.id.clone(), "focus"), self.open, window, cx);
         if !self.open {
             return div().into_any_element();
         }
