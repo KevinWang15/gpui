@@ -139,6 +139,36 @@ fn stack_only_pops_after_a_committed_edge_pan(cx: &mut TestAppContext) {
 }
 
 #[crate::test]
+fn system_back_stays_with_the_stack_as_its_page_moves(cx: &mut TestAppContext) {
+    use crate::{BackGestureEvent, BackGesturePhase::*};
+
+    let count = Rc::new(Cell::new(0));
+    let seen = count.clone();
+    let cx = show(cx, move || {
+        let seen = seen.clone();
+        navigation_stack("nav", 1, move |_, _, _| seen.set(seen.get() + 1))
+            .child("Root")
+            .child(
+                swipe_pager("tabs", 0, |_, _, _| {})
+                    .child("First")
+                    .child("Second"),
+            )
+            .into_any_element()
+    });
+    for end in [Cancelled, Committed] {
+        for (phase, progress) in [(Started, 0.), (Progressed, 0.6), (end, 1.)] {
+            cx.simulate_event(BackGestureEvent {
+                phase,
+                start_position: point(px(8.), px(100.)),
+                progress,
+            });
+            cx.run_until_parked();
+        }
+        assert_eq!(count.get(), usize::from(end == Committed));
+    }
+}
+
+#[crate::test]
 fn sheet_drag_cancels_or_dismisses_without_firing_backdrop(cx: &mut TestAppContext) {
     let count = Rc::new(Cell::new(0));
     let seen = count.clone();

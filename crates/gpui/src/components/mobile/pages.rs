@@ -82,11 +82,15 @@ impl RenderOnce for MobilePages {
             .size_full()
             .overflow_hidden()
             .child(probe);
+        // Hit testing uses the original start point throughout a system back
+        // gesture. Keep the listener stationary and above the covered pages,
+        // so the moving page cannot hide it or leave it behind.
+        let mut backdrop = div().absolute().inset_0().occlude();
         if stack && can_back {
             let change = self.on_change.clone();
             let mouse_back = change.clone();
             let slide = motion.clone();
-            root = root
+            backdrop = backdrop
                 .on_mouse_down(
                     MouseButton::Navigate(NavigationDirection::Back),
                     move |_, w, cx| {
@@ -151,26 +155,26 @@ impl RenderOnce for MobilePages {
                     },
                 );
         }
-        for (i, child) in self.children.into_iter().enumerate() {
+        let mut pages = self.children.into_iter().enumerate().map(|(i, child)| {
             let offset = i as f32 - pos;
             let x = if stack && offset < 0. {
                 if offset <= -1. { -1. } else { offset * 0.24 }
             } else {
                 offset
             };
-            root = root.child(
-                div()
-                    .id(("page", i))
-                    .absolute()
-                    .top_0()
-                    .left(relative(x))
-                    .size_full()
-                    .overflow_hidden()
-                    .bg(theme.background)
-                    .occlude()
-                    .child(child),
-            );
+            div()
+                .id(("page", i))
+                .absolute()
+                .top_0()
+                .left(relative(x))
+                .size_full()
+                .overflow_hidden()
+                .bg(theme.background)
+                .child(child)
+        });
+        if stack && current > 0 {
+            root = root.children(pages.by_ref().take(current)).child(backdrop);
         }
-        root
+        root.children(pages)
     }
 }
