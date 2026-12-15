@@ -129,13 +129,17 @@ impl RenderOnce for PullToRefresh {
                 !self.refreshing
                     && event.source == ScrollSource::Touch
                     && event.touch_phase == TouchPhase::Started
-                    && delta.y > px(0.)
+                    && delta.y > delta.x.abs()
             },
             move |event: &ScrollEvent, window, cx| {
                 let phase = event.touch_phase;
                 let dy = event.delta.pixel_delta(window.line_height()).y;
                 let request = state.update(cx, |pull, cx| {
+                    let armed = pull.distance.unwrap_or_default() >= THRESHOLD;
                     let request = pull.pan(phase, dy.into());
+                    if !armed && pull.distance.unwrap_or_default() >= THRESHOLD {
+                        window.haptic_feedback(crate::HapticFeedback::Impact);
+                    }
                     cx.notify();
                     request
                 });

@@ -196,6 +196,7 @@ pub struct InputState {
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
     paint_cache: Rc<RefCell<InputPaintCache>>,
+    touch: super::touch_text::Selection,
     is_selecting: bool,
     masked: bool,
     mask_revealed: bool,
@@ -240,6 +241,7 @@ impl InputState {
             selection_reversed: false,
             marked_range: None,
             paint_cache: Rc::new(RefCell::new(InputPaintCache::default())),
+            touch: Default::default(),
             is_selecting: false,
             masked: false,
             mask_revealed: false,
@@ -1196,7 +1198,18 @@ impl InputState {
             return;
         }
         window.focus(&self.focus_handle, cx);
-        window.request_virtual_keyboard();
+        self.touch = Default::default();
+        if self.can_edit() {
+            window.request_virtual_keyboard();
+        }
+        if window.last_input_was_touch()
+            && event.click_count == 2
+            && !self.masked
+            && self.marked_range.is_none()
+        {
+            super::touch_text::select_word(self, event.position, window, cx);
+            return;
+        }
         self.is_selecting = true;
 
         if self.can_edit()
@@ -1241,6 +1254,59 @@ impl InputState {
     ) {
         if self.is_selecting {
             self.select_to(self.index_for_mouse_position(event.position), window, cx);
+        }
+    }
+}
+
+impl super::touch_text::TouchText for InputState {
+    fn touch(&mut self) -> &mut super::touch_text::Selection {
+        &mut self.touch
+    }
+    fn focus(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+    fn enabled(&self) -> bool {
+        !self.masked && !self.disabled && self.marked_range.is_none()
+    }
+    fn editable(&self) -> bool {
+        self.can_edit()
+    }
+    fn text(&self) -> &str {
+        &self.content
+    }
+    fn range(&self) -> Range<usize> {
+        self.selected_range.clone()
+    }
+    fn bounds(&self) -> Bounds<Pixels> {
+        self.paint_cache.borrow().last_bounds.unwrap_or_default()
+    }
+    fn index(&self, mut p: crate::Point<Pixels>) -> usize {
+        p.y = self.bounds().center().y;
+        self.index_for_mouse_position(p)
+    }
+    fn caret(&self, i: usize, _: bool) -> Option<Bounds<Pixels>> {
+        let cache = self.paint_cache.borrow();
+        let b = cache.last_bounds?;
+        let x = cache
+            .last_layout
+            .as_ref()?
+            .x_for_index(self.content_offset_to_display(i));
+        Some(Bounds::new(
+            point(b.left() + x - cache.scroll_offset, b.top()),
+            crate::size(px(0.), b.size.height),
+        ))
+    }
+    fn select(&mut self, a: usize, b: usize, w: &mut Window, cx: &mut Context<Self>) {
+        self.move_to(a, w, cx);
+        self.select_to(b, w, cx);
+    }
+    fn edit(&mut self, op: super::touch_text::Edit, w: &mut Window, cx: &mut Context<Self>) {
+        use super::touch_text::Edit;
+        match op {
+            Edit::Copy => self.copy(&Copy, w, cx),
+            Edit::Cut => self.cut(&Cut, w, cx),
+            Edit::Paste => InputState::paste(self, &Paste, w, cx),
+            Edit::All => self.select_all(&SelectAll, w, cx),
         }
     }
 }
@@ -1895,7 +1961,9 @@ impl Render for InputState {
                 .flex_1()
                 .min_w_0()
                 .overflow_hidden()
-                .child(InputTextElement { state: cx.entity() }),
+                .relative()
+                .child(InputTextElement { state: cx.entity() })
+                .child(super::touch_text::overlay(self, window, cx)),
         );
 
         if show_clear {

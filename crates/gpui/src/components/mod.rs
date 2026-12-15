@@ -88,6 +88,7 @@ pub mod timeline;
 pub mod toast;
 pub mod toggle;
 pub mod tooltip;
+mod touch_text;
 pub mod tour;
 pub mod transfer_tags;
 pub mod transition_view;

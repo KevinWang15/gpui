@@ -356,3 +356,288 @@ fn a_second_finger_cancels_the_swipe_beneath_a_zoomable_view(cx: &mut TestAppCon
     touch(cx, Ended, 182., 50.);
     assert!(!executed.get());
 }
+
+#[crate::test]
+fn edge_back_outranks_nested_pager_only_at_the_edge(cx: &mut TestAppContext) {
+    let seen = Rc::new(Cell::new(""));
+    let signal = seen.clone();
+    let cx = show(cx, move || {
+        let a = signal.clone();
+        let b = signal.clone();
+        navigation_stack("stack", 1, move |_, _, _| a.set("stack"))
+            .child(div())
+            .child(
+                swipe_pager("pages", 1, move |_, _, _| b.set("pager"))
+                    .child(div())
+                    .child(div()),
+            )
+            .into_any_element()
+    });
+    for (start, end, name) in [(60., 222., "pager"), (10., 180., "stack")] {
+        seen.set("");
+        touch(cx, Started, start, 120.);
+        touch(cx, Moved, end, 120.);
+        touch(cx, Ended, end, 120.);
+        assert_eq!(seen.get(), name);
+    }
+}
+
+#[crate::test]
+fn pull_feedback_only_at_threshold_and_no_horizontal_steal(cx: &mut TestAppContext) {
+    let hits = Rc::new(Cell::new(0));
+    let feedback = hits.clone();
+    let cx = show(cx, || {
+        pull_to_refresh("r", false, |_, _, _| {})
+            .size_full()
+            .child(div().size_full())
+            .into_any_element()
+    });
+    cx.update(|w, _| {
+        w.set_haptic_handler(move |kind| {
+            assert_eq!(kind, crate::HapticFeedback::Impact);
+            feedback.set(feedback.get() + 1);
+        })
+    });
+    touch(cx, Started, 10., 12.);
+    touch(cx, Moved, 224., 160.);
+    touch(cx, Cancelled, 224., 160.);
+    assert_eq!(hits.get(), 0);
+    touch(cx, Started, 50., 12.);
+    for y in [45., 156., 170., 201.] {
+        touch(cx, Moved, 50., y);
+    }
+    touch(cx, Ended, 50., 201.);
+    assert_eq!(hits.get(), 1);
+}
+
+#[crate::test]
+fn holding_near_bottom_reorders_beyond_visible_rows(cx: &mut TestAppContext) {
+    let seen = Rc::new(Cell::new(None));
+    let signal = seen.clone();
+    let scroll = ScrollHandle::new();
+    let handle = scroll.clone();
+    let cx = show(cx, move || {
+        let s = signal.clone();
+        div()
+            .id("scroller")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&handle)
+            .child(
+                reorderable_list("steps", px(48.), move |pair, _, _| s.set(Some(*pair)))
+                    .auto_scroll(&handle)
+                    .children((0..14).map(|i| i.to_string())),
+            )
+            .into_any_element()
+    });
+    touch(cx, Started, 50., 22.);
+    cx.executor().advance_clock(Duration::from_millis(700));
+    touch(cx, Moved, 50., 235.);
+    for _ in 0..16 {
+        cx.executor().advance_clock(Duration::from_millis(20));
+        redraw(cx);
+    }
+    assert!(scroll.offset().y < px(-60.), "{:?}", scroll.offset());
+    touch(cx, Ended, 50., 235.);
+    assert!(matches!(seen.get(), Some((0, 5..))));
+    let after = scroll.offset();
+    cx.executor().advance_clock(Duration::from_millis(100));
+    redraw(cx);
+    assert_eq!(scroll.offset(), after);
+}
+
+#[crate::test]
+fn touch_edit_uses_current_word_and_keeps_undo(cx: &mut TestAppContext) {
+    use crate::components::{
+        InputState, input,
+        touch_text::{Edit, TouchText},
+    };
+    let f = cx.update(|cx| cx.new(|cx| InputState::new(cx).default_value("alpha beta")));
+    let field = f.clone();
+    let cx = show(cx, move || input(&field).w_full().into_any_element());
+    let hold_at = cx.update(|_, cx| f.read(cx).caret(2, false).unwrap().center());
+    let (x, y) = (f32::from(hold_at.x), f32::from(hold_at.y));
+    touch(cx, Started, x, y);
+    cx.executor().advance_clock(Duration::from_millis(700));
+    touch(cx, Ended, x, y);
+    assert_eq!(cx.update(|_, cx| f.read(cx).selected_range()), 0..5);
+    let end = cx.update(|_, cx| f.read(cx).caret(5, true).unwrap());
+    let to = cx.update(|_, cx| f.read(cx).caret(8, true).unwrap());
+    let y = f32::from(end.bottom()) + 6.;
+    touch(cx, Started, end.left().into(), y);
+    touch(cx, Moved, to.left().into(), y);
+    touch(cx, Ended, to.left().into(), y);
+    assert_eq!(cx.update(|_, cx| f.read(cx).selected_range()), 0..8);
+    cx.update(|w, cx| f.update(cx, |s, cx| s.edit(Edit::Cut, w, cx)));
+    assert_eq!(cx.update(|_, cx| f.read(cx).value().to_owned()), "ta");
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(
+        cx.update(|_, cx| f.read(cx).value().to_owned()),
+        "alpha beta"
+    );
+}
+
+#[crate::test]
+fn hold_selects_in_multiline_and_read_only_text(cx: &mut TestAppContext) {
+    use crate::components::{
+        SelectableTextState, TextBoxState, selectable_text, text_box, touch_text::TouchText,
+    };
+    let f = cx.update(|cx| cx.new(|cx| TextBoxState::new(cx).rows(2).default_value("alpha\nbeta")));
+    let r = cx.update(|cx| {
+        cx.new(|cx| {
+            SelectableTextState::new(cx)
+                .default_value("green apple")
+                .scrollable(false)
+        })
+    });
+    let a = f.clone();
+    let b = r.clone();
+    let cx = show(cx, move || {
+        div()
+            .size_full()
+            .child(text_box(&a))
+            .child(selectable_text(&b))
+            .into_any_element()
+    });
+    for (start, range) in [(true, 6..10), (false, 0..5)] {
+        // Dismiss the first selection's floating toolbar before touching the next field.
+        cx.update(|w, cx| w.blur(cx));
+        redraw(cx);
+        let p = cx
+            .update(|_, cx| {
+                if start {
+                    f.read(cx).caret(7, false)
+                } else {
+                    r.read(cx).caret(2, false)
+                }
+            })
+            .unwrap()
+            .center();
+        touch(cx, Started, p.x.into(), p.y.into());
+        cx.executor().advance_clock(Duration::from_millis(700));
+        touch(cx, Ended, p.x.into(), p.y.into());
+        assert_eq!(
+            cx.update(|_, cx| if start {
+                f.read(cx).selected_range()
+            } else {
+                r.read(cx).selected_range()
+            }),
+            range
+        );
+    }
+}
+
+#[crate::test]
+fn vertical_drag_inside_horizontal_strip_scrolls_parent(cx: &mut TestAppContext) {
+    let horizontal = ScrollHandle::new();
+    let vertical = ScrollHandle::new();
+    let h = horizontal.clone();
+    let v = vertical.clone();
+    let cx = show(cx, move || {
+        div()
+            .id("outer")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&v)
+            .child(
+                div()
+                    .id("strip")
+                    .w_full()
+                    .h(px(180.))
+                    .overflow_x_scroll()
+                    .track_scroll(&h)
+                    .child(div().w(px(900.)).h_full()),
+            )
+            .child(div().h(px(800.)))
+            .into_any_element()
+    });
+    for phase in [Started, Moved, Ended] {
+        touch(cx, phase, 90., if phase == Started { 150. } else { 70. });
+    }
+    assert!(vertical.offset().y < px(-30.));
+    assert_eq!(horizontal.offset().x, px(0.));
+}
+
+#[crate::test]
+fn gallery_pans_while_zoomed_and_dismisses_only_at_fit(cx: &mut TestAppContext) {
+    let page = Rc::new(Cell::new(0));
+    let closed = Rc::new(Cell::new(false));
+    let selected = page.clone();
+    let dismissed = closed.clone();
+    let cx = show(cx, move || {
+        let (to, close) = (selected.clone(), dismissed.clone());
+        swipeable_gallery(
+            "prints",
+            selected.get(),
+            move |i, _, _| to.set(*i),
+            move |_, _, _| close.set(true),
+        )
+        .child(
+            div()
+                .id("print")
+                .debug_selector(|| "gallery-image".into())
+                .size_full(),
+        )
+        .child(div().size_full())
+        .into_any_element()
+    });
+    for zoomed in [true, false] {
+        for _ in 0..2 {
+            touch(cx, Started, 110., 100.);
+            touch(cx, Ended, 110., 100.);
+        }
+        redraw(cx);
+        assert_eq!(
+            cx.debug_bounds("gallery-image").unwrap().size.width,
+            px(if zoomed { 480. } else { 240. })
+        );
+        touch(cx, Started, 200., 100.);
+        touch(cx, Moved, 20., 100.);
+        // Pause before lifting so the next tap is not used to stop a fling.
+        cx.executor().advance_clock(Duration::from_millis(60));
+        touch(cx, Ended, 20., 100.);
+        assert_eq!(page.get(), usize::from(!zoomed));
+        redraw(cx);
+        touch(cx, Started, 120., 65.);
+        touch(cx, Moved, 120., 210.);
+        cx.executor().advance_clock(Duration::from_millis(60));
+        touch(cx, Ended, 120., 210.);
+        assert_eq!(closed.get(), !zoomed);
+    }
+}
+
+#[crate::test]
+fn touch_controls_leave_passwords_and_ime_preedit_to_the_editor(cx: &mut TestAppContext) {
+    use crate::EntityInputHandler;
+    use crate::components::{InputState, input, touch_text::TouchText};
+    let secret =
+        cx.update(|cx| cx.new(|cx| InputState::new(cx).default_value("private").masked(true)));
+    let ime = cx.update(|cx| cx.new(InputState::new));
+    let first = secret.clone();
+    let second = ime.clone();
+    let cx = show(cx, move || {
+        div()
+            .size_full()
+            .child(input(&first).w_full())
+            .child(input(&second).w_full())
+            .into_any_element()
+    });
+    cx.update(|w, cx| {
+        ime.update(cx, |s, cx| {
+            w.focus(s.focus(), cx);
+            s.replace_and_mark_text_in_range(None, "中文", Some(2..2), w, cx);
+        })
+    });
+    redraw(cx);
+    for field in [&secret, &ime] {
+        let at = cx.update(|_, cx| field.read(cx).bounds().center());
+        touch(cx, Started, at.x.into(), at.y.into());
+        cx.executor().advance_clock(Duration::from_millis(700));
+        touch(cx, Ended, at.x.into(), at.y.into());
+    }
+    cx.update(|_, cx| {
+        assert!(secret.read(cx).selected_range().is_empty());
+        assert!(ime.read(cx).has_marked_text());
+        assert_eq!(ime.read(cx).value(), "中文");
+    });
+}

@@ -207,12 +207,16 @@ impl RenderOnce for WheelPicker {
                 let step = -scroll_y(e);
                 let now = cx.background_executor().now();
                 let next = state.update(cx, |m, cx| {
+                    let previous = m.value.round();
                     let finish = if e.source == ScrollSource::Pointer {
                         (step != 0.).then_some(base + step.signum())
                     } else {
                         m.pan(e.touch_phase, step / ROW, w, now)
                     };
                     m.value = m.value.clamp(0., (n - 1) as f32);
+                    if e.source == ScrollSource::Touch && m.value.round() != previous {
+                        w.haptic_feedback(crate::HapticFeedback::Selection);
+                    }
                     cx.notify();
                     finish.map(|to| {
                         m.settle(base, now);

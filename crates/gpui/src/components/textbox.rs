@@ -371,6 +371,7 @@ pub struct TextBoxState {
     /// routing (`custom_scroll`), which asks between frames.
     scroll_extent: std::rc::Rc<std::cell::Cell<(Pixels, Pixels)>>,
     scrollbar_state: std::rc::Rc<std::cell::RefCell<crate::OverlayScrollbarState>>,
+    touch: super::touch_text::Selection,
     is_selecting: bool,
     rows: usize,
     max_rows: Option<usize>,
@@ -432,6 +433,7 @@ impl TextBoxState {
             scrollbar_state: std::rc::Rc::new(std::cell::RefCell::new(
                 crate::OverlayScrollbarState::default(),
             )),
+            touch: Default::default(),
             is_selecting: false,
             rows: 4,
             max_rows: None,
@@ -1343,7 +1345,10 @@ impl TextBoxState {
             return;
         }
         window.focus(&self.focus_handle, cx);
-        window.request_virtual_keyboard();
+        self.touch = Default::default();
+        if self.can_edit() {
+            window.request_virtual_keyboard();
+        }
         self.is_selecting = true;
         let (idx, upstream) = self.index_for_mouse_position_with_affinity(event.position);
         if event.click_count == 3 {
@@ -2160,6 +2165,70 @@ impl<S: TextBoxBacking> crate::ScrollbarController for TextBoxScrollbarControlle
     }
 }
 
+impl<S: TextBoxBacking> super::touch_text::TouchText for S {
+    fn touch(&mut self) -> &mut super::touch_text::Selection {
+        &mut self.textbox_mut().touch
+    }
+    fn focus(&self) -> &FocusHandle {
+        &self.textbox().focus_handle
+    }
+    fn enabled(&self) -> bool {
+        !self.textbox().disabled && self.textbox().marked_range.is_none()
+    }
+    fn editable(&self) -> bool {
+        self.textbox().can_edit()
+    }
+    fn text(&self) -> &str {
+        &self.textbox().content
+    }
+    fn range(&self) -> Range<usize> {
+        self.textbox().selected_range.clone()
+    }
+    fn bounds(&self) -> Bounds<Pixels> {
+        self.textbox().last_bounds.unwrap_or_default()
+    }
+    fn index(&self, mut p: crate::Point<Pixels>) -> usize {
+        let b = self.bounds();
+        p.y = p.y.clamp(b.top(), (b.bottom() - px(1.)).max(b.top()));
+        self.textbox().index_for_mouse_position(p)
+    }
+    fn caret(&self, i: usize, end: bool) -> Option<Bounds<Pixels>> {
+        let tb = self.textbox();
+        if !tb.has_fresh_layout() && !tb.content.is_empty() {
+            return None;
+        }
+        let b = tb.last_bounds?;
+        let row = visual_row_index_in(&tb.last_visual_rows, i, end);
+        let x = tb.visual_x_for_offset(row, i) - tb.scroll_x;
+        let y = tb.last_line_height * row as f32 - tb.scroll_y;
+        Some(Bounds::new(
+            point(b.left() + x, b.top() + y),
+            crate::size(px(0.), tb.last_line_height),
+        ))
+    }
+    fn select(&mut self, a: usize, b: usize, w: &mut Window, cx: &mut Context<Self>) {
+        let tb = self.textbox_mut();
+        tb.move_to(a, true, w, cx);
+        tb.select_to(b, true, w, cx);
+    }
+    fn scroll(&mut self, dy: Pixels) -> bool {
+        let tb = self.textbox_mut();
+        let before = tb.scroll_y;
+        tb.scroll_y = (before + dy).clamp(px(0.), tb.scroll_extent.get().1);
+        before != tb.scroll_y
+    }
+    fn edit(&mut self, op: super::touch_text::Edit, w: &mut Window, cx: &mut Context<Self>) {
+        use super::touch_text::Edit;
+        let tb = self.textbox_mut();
+        match op {
+            Edit::Copy => tb.copy(w, cx),
+            Edit::Cut => tb.cut(w, cx),
+            Edit::Paste => tb.paste(w, cx),
+            Edit::All => tb.select_all(w, cx),
+        }
+    }
+}
+
 fn access_blink<S: TextBoxBacking>(this: &mut S) -> &mut CursorBlink {
     &mut this.textbox_mut().blink
 }
@@ -2302,8 +2371,15 @@ fn render_textbox_backing<S: TextBoxBacking>(
                     el.cursor(CursorStyle::IBeam)
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this: &mut S, ev, window, cx| {
-                                this.textbox_mut().on_mouse_down(ev, window, cx);
+                            cx.listener(|this: &mut S, ev: &MouseDownEvent, window, cx| {
+                                if window.last_input_was_touch()
+                                    && ev.click_count == 2
+                                    && this.textbox().marked_range.is_none()
+                                {
+                                    super::touch_text::select_word(this, ev.position, window, cx);
+                                } else {
+                                    this.textbox_mut().on_mouse_down(ev, window, cx);
+                                }
                             }),
                         )
                         .custom_scroll(
@@ -2438,7 +2514,9 @@ fn render_textbox_backing<S: TextBoxBacking>(
                     }))
                 })
                 .when(disabled, |el| el.cursor_not_allowed())
-                .child(MultiLineTextElement { state: cx.entity() }),
+                .relative()
+                .child(MultiLineTextElement { state: cx.entity() })
+                .child(super::touch_text::overlay(this, window, cx)),
         )
         .when_some(counter_text, |el, text| {
             el.child(

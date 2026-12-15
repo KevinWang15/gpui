@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 // A hold belongs to the innermost hit target. Once captured, finish even if
 // the finger leaves the element. Short taps and ordinary scrolls pass through.
-fn hold<T: 'static>(
+pub(super) fn hold<T: 'static>(
     owner: Entity<T>,
     listener: impl Fn(&LongPressEvent, Bounds<Pixels>, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -25,6 +25,7 @@ fn hold<T: 'static>(
                         return;
                     }
                     w.capture_long_press(&owner);
+                    w.haptic_feedback(crate::HapticFeedback::LongPress);
                 } else if !w.has_long_press_capture(&owner) {
                     return;
                 }
@@ -105,6 +106,22 @@ struct Drag {
     from: usize,
     to: usize,
     delta: Pixels,
+    origin: crate::Point<Pixels>,
+    finger: crate::Point<Pixels>,
+    initial_scroll: Pixels,
+    edge: super::EdgeAutoScroll,
+}
+
+impl Drag {
+    fn update(&mut self, height: Pixels, len: usize, scroll: Pixels, w: &Window) {
+        self.delta = self.finger.y - self.origin.y + (self.initial_scroll - scroll);
+        let to =
+            (self.from as f32 + (self.delta / height).round()).clamp(0., (len - 1) as f32) as usize;
+        if self.to != to {
+            self.to = to;
+            w.haptic_feedback(crate::HapticFeedback::Selection);
+        }
+    }
 }
 
 /// A list of fixed-height rows. Hold any row, then drag it to a new slot.
@@ -113,6 +130,7 @@ struct Drag {
 pub struct ReorderableList {
     id: ElementId,
     height: Pixels,
+    scroll: Option<crate::ScrollHandle>,
     children: Vec<AnyElement>,
     on_move: Handler<(usize, usize)>,
 }
@@ -125,8 +143,16 @@ pub fn reorderable_list(
     ReorderableList {
         id: id.into(),
         height: row_height.max(px(1.)),
+        scroll: None,
         children: Vec::new(),
         on_move: Rc::new(on_move),
+    }
+}
+impl ReorderableList {
+    /// Pass the enclosing vertical scroll view's handle to allow dragging past its edges.
+    pub fn auto_scroll(mut self, scroll: &crate::ScrollHandle) -> Self {
+        self.scroll = Some(scroll.clone());
+        self
     }
 }
 impl ParentElement for ReorderableList {
@@ -139,7 +165,19 @@ impl RenderOnce for ReorderableList {
         let len = self.children.len();
         let h = self.height;
         let drag = w.use_keyed_state((self.id.clone(), "reordering"), cx, |_, _| None::<Drag>);
-        let active = drag.read(cx).filter(|a| a.from < len && a.to < len);
+        let active = drag.update(cx, |slot, cx| {
+            if !w.has_long_press_capture(&drag) || slot.is_some_and(|d| d.from >= len) {
+                *slot = None;
+            }
+            if let (Some(d), Some(scroll)) = (slot.as_mut(), &self.scroll)
+                && d.finger != d.origin
+            {
+                d.edge
+                    .scroll_y(scroll, d.finger, cx.background_executor().now(), w);
+                d.update(h, len, scroll.offset().y, w);
+            }
+            *slot
+        });
         let mut el = div().id(self.id).relative().w_full().h(h * len as f32);
         if len == 0 {
             return el;
@@ -174,15 +212,33 @@ impl RenderOnce for ReorderableList {
         el.children(raised)
             .child(hold(drag.clone(), move |e, b, w, cx| {
                 let moved = drag.update(cx, |slot, cx| {
-                    let from = (((e.start_position.y - b.top()) / h).floor() as usize).min(len - 1);
-                    let from = slot.map_or(from, |d| d.from);
-                    let delta = e.position.y - e.start_position.y;
-                    let to =
-                        (from as f32 + (delta / h).round()).clamp(0., (len - 1) as f32) as usize;
-                    *slot = matches!(e.phase, TouchPhase::Started | TouchPhase::Moved)
-                        .then_some(Drag { from, to, delta });
+                    let scroll = self.scroll.as_ref().map_or(px(0.), |s| s.offset().y);
                     cx.notify();
-                    (e.phase == TouchPhase::Ended && from < len && from != to).then_some((from, to))
+                    if e.phase == TouchPhase::Started {
+                        let from =
+                            (((e.start_position.y - b.top()) / h).floor() as usize).min(len - 1);
+                        *slot = Some(Drag {
+                            from,
+                            to: from,
+                            delta: px(0.),
+                            origin: e.start_position,
+                            finger: e.position,
+                            initial_scroll: scroll,
+                            edge: Default::default(),
+                        });
+                    }
+                    if e.phase == TouchPhase::Cancelled {
+                        *slot = None;
+                        return None;
+                    }
+                    let d = slot.as_mut()?;
+                    d.finger = e.position;
+                    d.update(h, len, scroll, w);
+                    if e.phase != TouchPhase::Ended {
+                        return None;
+                    }
+                    let Drag { from, to, .. } = slot.take()?;
+                    (from < len && from != to).then_some((from, to))
                 });
                 if let Some(pair) = moved {
                     (self.on_move)(&pair, w, cx);

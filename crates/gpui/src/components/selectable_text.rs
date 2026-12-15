@@ -289,6 +289,7 @@ pub struct SelectableTextState {
     selected_range: Range<usize>,
     selection_reversed: bool,
     preferred_col: Option<usize>,
+    touch: super::touch_text::Selection,
     is_selecting: bool,
     drag_mode: DragMode,
     scrollable: bool,
@@ -332,6 +333,7 @@ impl SelectableTextState {
             selected_range: 0..0,
             selection_reversed: false,
             preferred_col: None,
+            touch: Default::default(),
             is_selecting: false,
             drag_mode: DragMode::Char,
             scrollable: true,
@@ -870,6 +872,11 @@ impl SelectableTextState {
         window.focus(&self.focus_handle, cx);
         window.prevent_default();
         self.context_menu_position = None;
+        self.touch = Default::default();
+        if window.last_input_was_touch() && event.click_count == 2 {
+            super::touch_text::select_word(self, event.position, window, cx);
+            return;
+        }
         self.is_selecting = true;
         self.preferred_col = None;
         self.last_drag_position = Some(event.position);
@@ -1222,6 +1229,63 @@ impl SelectableTextState {
     }
 }
 
+impl super::touch_text::TouchText for SelectableTextState {
+    fn touch(&mut self) -> &mut super::touch_text::Selection {
+        &mut self.touch
+    }
+    fn focus(&self) -> &FocusHandle {
+        &self.focus_handle
+    }
+    fn enabled(&self) -> bool {
+        self.context_menu_enabled
+    }
+    fn editable(&self) -> bool {
+        false
+    }
+    fn text(&self) -> &str {
+        &self.text
+    }
+    fn range(&self) -> Range<usize> {
+        self.selected_range.clone()
+    }
+    fn bounds(&self) -> Bounds<Pixels> {
+        self.viewport_bounds()
+    }
+    fn index(&self, p: Point<Pixels>) -> usize {
+        self.byte_offset_for_position(p, true)
+            .unwrap_or(self.cursor_offset())
+    }
+    fn caret(&self, i: usize, _: bool) -> Option<Bounds<Pixels>> {
+        let chunks = self.rendered_chunks.borrow();
+        let rc = chunks
+            .iter()
+            .find(|c| c.chunk.range.start <= i && i <= c.chunk.range.end)?;
+        let p = rc.layout.position_for_index(i - rc.chunk.range.start)?;
+        Some(Bounds::new(p, crate::size(px(0.), rc.layout.line_height())))
+    }
+    fn select(&mut self, a: usize, b: usize, _: &mut Window, cx: &mut Context<Self>) {
+        self.update_selection_to(a, b, cx);
+    }
+    fn scroll(&mut self, dy: Pixels) -> bool {
+        if !self.scrollable {
+            return false;
+        }
+        let before = self.list_state.logical_scroll_top();
+        self.list_state.scroll_by(dy);
+        before != self.list_state.logical_scroll_top()
+    }
+    fn edit(&mut self, op: super::touch_text::Edit, _: &mut Window, cx: &mut Context<Self>) {
+        use super::touch_text::Edit;
+        match op {
+            Edit::Copy => {
+                self.copy_selection(cx);
+            }
+            Edit::All => self.select_all(cx),
+            _ => {}
+        }
+    }
+}
+
 impl Render for SelectableTextState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -1394,6 +1458,7 @@ impl Render for SelectableTextState {
             .on_action(cx.listener(Self::on_select_line_end_action))
             .on_action(cx.listener(Self::on_select_doc_start_action))
             .on_action(cx.listener(Self::on_select_doc_end_action))
+            .child(super::touch_text::overlay(self, window, cx))
             .child(content)
             .child(menu);
 

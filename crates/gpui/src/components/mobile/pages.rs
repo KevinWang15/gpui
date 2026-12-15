@@ -112,40 +112,42 @@ impl RenderOnce for MobilePages {
                 });
         }
         if self.enabled && n > 0 {
-            root = root.custom_scroll(
-                motion.entity_id(),
-                move |d, e| {
-                    horizontal(d, e)
-                        && if stack {
-                            can_back && d.x > px(0.) && e.position.x - bounds.left() < px(32.)
-                        } else {
-                            if d.x > px(0.) { can_back } else { current < n }
+            root = root
+                .when(stack, |d| d.prioritize_touch_scroll())
+                .custom_scroll(
+                    motion.entity_id(),
+                    move |d, e| {
+                        horizontal(d, e)
+                            && if stack {
+                                can_back && d.x > px(0.) && e.position.x - bounds.left() < px(32.)
+                            } else {
+                                if d.x > px(0.) { can_back } else { current < n }
+                            }
+                    },
+                    move |e, w, cx| {
+                        let now = cx.background_executor().now();
+                        let next = motion.update(cx, |m, cx| {
+                            let end = m.pan(e.touch_phase, -scroll_x(e) / width, w, now);
+                            let min = (base - 1.).max(0.);
+                            let max = if stack {
+                                base
+                            } else {
+                                (base + 1.).min(n as f32)
+                            };
+                            m.value = m.value.clamp(min, max);
+                            cx.notify();
+                            end.map(|dest| {
+                                m.settle(base, now);
+                                dest.round().clamp(min, max) as usize
+                            })
+                        });
+                        if let Some(page) = next
+                            && page != current
+                        {
+                            (self.on_change)(&page, w, cx);
                         }
-                },
-                move |e, w, cx| {
-                    let now = cx.background_executor().now();
-                    let next = motion.update(cx, |m, cx| {
-                        let end = m.pan(e.touch_phase, -scroll_x(e) / width, w, now);
-                        let min = (base - 1.).max(0.);
-                        let max = if stack {
-                            base
-                        } else {
-                            (base + 1.).min(n as f32)
-                        };
-                        m.value = m.value.clamp(min, max);
-                        cx.notify();
-                        end.map(|dest| {
-                            m.settle(base, now);
-                            dest.round().clamp(min, max) as usize
-                        })
-                    });
-                    if let Some(page) = next
-                        && page != current
-                    {
-                        (self.on_change)(&page, w, cx);
-                    }
-                },
-            );
+                    },
+                );
         }
         for (i, child) in self.children.into_iter().enumerate() {
             let offset = i as f32 - pos;
