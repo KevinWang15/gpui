@@ -5981,9 +5981,13 @@ impl Window {
         // A corner's inner border edge is a quarter ellipse around the
         // corner's center, with the border widths taken off its radius.
         let corner_inset = |radius: ScaledPixels, width_x: ScaledPixels, width_y: ScaledPixels| {
+            // The center and four strips each get their own clip. Fractional
+            // clip edges can partially cover the same pixel twice, exposing
+            // the backdrop along an internal seam. Round inward in device
+            // pixels so the center also stays clear of the corner arcs.
             point(
-                width_x.max(radius - (radius - width_x) * cos),
-                width_y.max(radius - (radius - width_y) * sin),
+                width_x.max(radius - (radius - width_x) * cos).ceil(),
+                width_y.max(radius - (radius - width_y) * sin).ceil(),
             )
         };
 
@@ -11781,6 +11785,31 @@ mod tests {
                 assert_eq!(snapped.bottom().0, (40.375 * scale).ceil());
             });
         });
+    }
+
+    #[test]
+    fn rounded_quad_splits_share_device_pixel_edges() {
+        // A top-rounded sheet at 125% scale and the same shape in landscape.
+        for (width, height) in [(420., 247.), (693., 168.), (336., 198.)] {
+            let radius = ScaledPixels(27.5);
+            let quad = crate::Quad {
+                bounds: Bounds::new(
+                    point(ScaledPixels(100.), ScaledPixels(443.)),
+                    size(ScaledPixels(width), ScaledPixels(height)),
+                ),
+                corner_radii: crate::Corners {
+                    top_left: radius,
+                    top_right: radius,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let inner = Window::largest_border_interior(&quad);
+            assert!(!inner.is_empty());
+            for edge in [inner.left(), inner.right(), inner.top(), inner.bottom()] {
+                assert_eq!(edge, edge.round());
+            }
+        }
     }
 
     #[gpui::test]
