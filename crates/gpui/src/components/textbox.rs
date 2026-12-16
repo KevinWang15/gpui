@@ -1937,7 +1937,7 @@ impl<S: TextBoxBacking> Element for MultiLineTextElement<S> {
                 if y + line_height >= bounds.top() && y <= bounds.bottom() {
                     cursor = Some(fill(
                         Bounds::new(point(x, y), size(px(1.5), line_height)),
-                        theme.primary,
+                        theme.caret_color(),
                     ));
                 }
             }

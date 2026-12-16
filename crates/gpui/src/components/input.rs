@@ -1689,7 +1689,7 @@ impl Element for InputTextElement {
                         point(bounds.left() + cursor_x - scroll_offset, bounds.top()),
                         size(px(1.5), bounds.bottom() - bounds.top()),
                     ),
-                    theme.primary,
+                    theme.caret_color(),
                 )),
             )
         } else {

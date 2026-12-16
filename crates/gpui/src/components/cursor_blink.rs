@@ -235,6 +235,25 @@ mod tests {
     }
 
     #[crate::test]
+    fn input_caret_can_differ_from_primary_and_text(cx: &mut TestAppContext) {
+        use crate::components::Theme;
+
+        let caret = Hsla::from(crate::rgb(0x3984e7));
+        cx.update(|cx| {
+            init_components(cx);
+            let mut theme = Theme::dark();
+            theme.primary = theme.foreground;
+            theme.caret = Some(caret);
+            Theme::set_global(theme, cx);
+        });
+        let (input, cx) = cx.add_window_view(|_, cx| InputState::new(cx).default_value("hello"));
+        activate(cx);
+        input.update_in(cx, |i, window, cx| window.focus(&i.focus_handle(cx), cx));
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| has_caret_quad(window, caret, 2.5)));
+    }
+
+    #[crate::test]
     fn input_cursor_blinks_resets_on_activity_and_stops_when_inactive(cx: &mut TestAppContext) {
         cx.update(init_components);
         let (input, cx) = cx.add_window_view(|_, cx| InputState::new(cx).default_value("hello"));

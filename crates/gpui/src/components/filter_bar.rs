@@ -1462,7 +1462,7 @@ impl FilterBar {
                             .w(px(1.5))
                             .h(px(15.))
                             .ml(px(1.))
-                            .when(cursor_visible, |el| el.bg(theme.primary)),
+                            .when(cursor_visible, |el| el.bg(theme.caret_color())),
                     )
                 })
         } else if focused {
@@ -1475,7 +1475,7 @@ impl FilterBar {
                     div()
                         .w(px(1.5))
                         .h(px(15.))
-                        .when(cursor_visible, |el| el.bg(theme.primary)),
+                        .when(cursor_visible, |el| el.bg(theme.caret_color())),
                 )
                 .when(!has_content, |el| {
                     el.child(

@@ -250,6 +250,9 @@ pub struct Theme {
     pub input_border_hover: Hsla,
     /// Focus ring color.
     pub ring: Hsla,
+    /// Optional color for text carets and touch handles. Choose a color that also
+    /// stands out against the inverted background of the touch magnifier.
+    pub caret: Option<Hsla>,
     /// Text selection highlight color.
     pub selection: Hsla,
     /// Floating popover / dropdown / modal surface.
@@ -425,6 +428,10 @@ impl TransitionStyle {
 }
 
 impl Theme {
+    pub(crate) fn caret_color(&self) -> Hsla {
+        self.caret.unwrap_or(self.primary)
+    }
+
     /// Light theme.
     pub fn light() -> Self {
         Self {
@@ -470,6 +477,7 @@ impl Theme {
             input_border: palette::SLATE_300.into(),
             input_border_hover: palette::SLATE_400.into(),
             ring: palette::INDIGO_600.into(),
+            caret: None,
             selection: Hsla::from(palette::INDIGO_500).opacity(0.22),
             popover: palette::WHITE.into(),
             popover_foreground: palette::SLATE_900.into(),
@@ -552,6 +560,7 @@ impl Theme {
             input_border: palette::SLATE_700.into(),
             input_border_hover: palette::SLATE_600.into(),
             ring: palette::INDIGO_400.into(),
+            caret: None,
             selection: Hsla::from(palette::INDIGO_400).opacity(0.32),
             popover: palette::SLATE_900.into(),
             popover_foreground: palette::SLATE_50.into(),

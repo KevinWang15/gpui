@@ -991,7 +991,7 @@ impl Render for PinInputState {
                         .w(px(2.))
                         .h(font_px)
                         .rounded_full()
-                        .when(show_caret, |el| el.bg(theme.primary))
+                        .when(show_caret, |el| el.bg(theme.caret_color()))
                         .into_any_element()
                 } else {
                     div()

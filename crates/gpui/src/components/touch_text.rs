@@ -287,8 +287,8 @@ pub(super) fn overlay<T: TouchText>(
             .flex_col()
             .items_center()
             .when(!end, |d| d.flex_col_reverse())
-            .child(div().w(px(2.)).h(b.size.height).bg(t.primary))
-            .child(div().size(px(12.)).rounded_full().bg(t.primary));
+            .child(div().w(px(2.)).h(b.size.height).bg(t.caret_color()))
+            .child(div().size(px(12.)).rounded_full().bg(t.caret_color()));
         root = root.child(deferred(anchored().position(origin).child(marker)).priority(7));
     }
     let mut bar = div()
@@ -322,14 +322,14 @@ pub(super) fn overlay<T: TouchText>(
             .px(px(12.))
             .whitespace_nowrap()
             .child(left)
-            // The loupe uses inverse colors. Primary can match its background.
+            // The loupe uses inverse colors, so fall back to its own ink.
             .child(
                 div()
                     .flex_shrink_0()
                     .mx(px(1.))
                     .w(px(2.))
                     .h(px(24.))
-                    .bg(t.background),
+                    .bg(t.caret.unwrap_or(t.background)),
             )
             .child(right);
         let b = s.bounds();
