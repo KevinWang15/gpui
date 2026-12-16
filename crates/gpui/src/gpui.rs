@@ -83,6 +83,7 @@ mod hot_reload;
 #[cfg(any(
     test,
     target_os = "windows",
+    target_os = "android",
     target_os = "linux",
     target_family = "wasm",
     feature = "test-support",
@@ -121,7 +122,12 @@ pub mod private {
     pub use serde_json;
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux", target_family = "wasm"))]
+#[cfg(any(
+    target_os = "android",
+    target_os = "windows",
+    target_os = "linux",
+    target_family = "wasm"
+))]
 pub use queue::{PriorityQueueReceiver, PriorityQueueSender};
 
 pub use accesskit::{Action as AccessibleAction, Orientation, Role, Toggled};
