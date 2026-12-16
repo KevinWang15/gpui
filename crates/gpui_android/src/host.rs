@@ -19,7 +19,7 @@ enum Command {
     Attach {
         surface: NativeWindow,
         scale: f32,
-        new_activity: bool,
+        activity: ThreadId,
     },
     Detach(mpsc::Sender<()>),
     Active(bool),
@@ -80,7 +80,6 @@ pub fn run(
 
     let mut destroyed = false;
     let mut attached = false;
-    let mut new_activity = true;
     while !destroyed {
         app.poll_events(None, |event| {
             let PollEvent::Main(event) = event else {
@@ -103,7 +102,7 @@ pub fn run(
                         post(Command::Attach {
                             surface: window,
                             scale: density as f32 / 160.,
-                            new_activity: std::mem::take(&mut new_activity),
+                            activity: id,
                         });
                         attached = true;
                     }
@@ -202,6 +201,7 @@ fn render(
     let platform = platform::init(emoji);
     let mut launch = Some(launch);
     let mut _app = None;
+    let mut attached_activity = None;
     let mut urls = Vec::new();
     let mut active = true;
     loop {
@@ -210,16 +210,18 @@ fn render(
                 Command::Attach {
                     surface,
                     scale,
-                    new_activity,
+                    activity,
                 } => {
                     if let Err(err) = platform.attach(surface, scale) {
                         log::error!("Attaching Android surface: {err:#}");
                         continue;
                     }
+                    // A failed attach must leave the next surface eligible to reopen.
+                    let previous = attached_activity.replace(activity);
                     let win = platform.window.get().expect("attached Android window");
                     if let Some(start) = launch.take() {
                         _app = Some(start(Application::with_platform(platform.clone())));
-                    } else if new_activity {
+                    } else if previous != Some(activity) {
                         // NativeActivity can call android_main before Java has
                         // finished onCreate. The first surface is our safe point
                         // for rebinding native views to the new Activity.

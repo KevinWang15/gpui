@@ -67,8 +67,14 @@ pub fn get_string(env: &mut jni::Env<'_>, obj: &JObject<'_>) -> String {
     if obj.is_null() {
         return String::new();
     }
-    let jstr = unsafe { JString::from_raw(env, obj.as_raw()) };
-    jstr.to_string()
+    match env.as_cast::<JString>(obj) {
+        Ok(text) => text.to_string(),
+        Err(error) => {
+            env.exception_clear();
+            log::warn!("Expected a Java String: {error}");
+            String::new()
+        }
+    }
 }
 
 /// Extension trait for converting `jni::errors::Result<T>` to `Result<T, String>`.

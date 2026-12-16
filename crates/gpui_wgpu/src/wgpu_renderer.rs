@@ -270,6 +270,14 @@ pub struct WgpuSurfaceConfig {
     pub preferred_present_mode: Option<wgpu::PresentMode>,
 }
 
+impl WgpuSurfaceConfig {
+    fn present_mode(&self, supported: &[wgpu::PresentMode]) -> wgpu::PresentMode {
+        self.preferred_present_mode
+            .filter(|mode| supported.contains(mode))
+            .unwrap_or(wgpu::PresentMode::Fifo)
+    }
+}
+
 struct WgpuPipelines {
     quads: wgpu::RenderPipeline,
     opaque_quads: wgpu::RenderPipeline,
@@ -647,10 +655,7 @@ impl WgpuRenderer {
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: clamped_width.max(1),
             height: clamped_height.max(1),
-            present_mode: config
-                .preferred_present_mode
-                .filter(|mode| surface_caps.present_modes.contains(mode))
-                .unwrap_or(wgpu::PresentMode::Fifo),
+            present_mode: config.present_mode(&surface_caps.present_modes),
             desired_maximum_frame_latency: 2,
             alpha_mode,
             view_formats: vec![],
@@ -3462,8 +3467,8 @@ impl WgpuRenderer {
     }
 
     /// Replace the wgpu surface with a new one (e.g. after Android destroys
-    /// and recreates the native window).  Keeps the device, queue, atlas, and
-    /// all pipelines intact so cached `AtlasTextureId`s remain valid.
+    /// and recreates the native window). Keeps the device, queue and atlas
+    /// intact so cached `AtlasTextureId`s remain valid.
     ///
     /// The `instance` **must** be the same [`wgpu::Instance`] that was used to
     /// create the adapter and device (i.e. from the [`WgpuContext`]).  Using a
@@ -3482,22 +3487,15 @@ impl WgpuRenderer {
 
         let surface = create_surface(instance, window_handle.as_raw())?;
 
-        let width = (config.size.width.0 as u32).max(1);
-        let height = (config.size.height.0 as u32).max(1);
-
-        let alpha_mode = if config.transparent {
-            self.transparent_alpha_mode
-        } else {
-            self.opaque_alpha_mode
-        };
-        let alpha_mode_changed = alpha_mode != self.surface_config.alpha_mode;
-
-        self.surface_config.width = width;
-        self.surface_config.height = height;
-        self.surface_config.alpha_mode = alpha_mode;
-        if let Some(mode) = config.preferred_present_mode {
-            self.surface_config.present_mode = mode;
-        }
+        // Check the replacement surface's capabilities before dropping the old one.
+        let context = self
+            .context
+            .as_ref()
+            .context("Missing GPU context")?
+            .borrow();
+        let context = context.as_ref().context("GPU context unavailable")?;
+        let (next, transparent, opaque) =
+            Self::surface_configuration(&surface, &context.adapter, &context.device, &config)?;
 
         let mut core = match std::mem::replace(&mut self.state, RendererState::Released) {
             RendererState::Ready {
@@ -3512,10 +3510,15 @@ impl WgpuRenderer {
                 anyhow::bail!("Cannot replace the surface: GPU resources have been released")
             }
         };
-        if alpha_mode_changed {
-            core.rebuild_pipelines(self.surface_config.format, alpha_mode);
+        if next.format != self.surface_config.format
+            || next.alpha_mode != self.surface_config.alpha_mode
+        {
+            core.rebuild_pipelines(next.format, next.alpha_mode);
         }
-        surface.configure(&core.resources.device, &self.surface_config);
+        surface.configure(&core.resources.device, &next);
+        self.surface_config = next;
+        self.transparent_alpha_mode = transparent;
+        self.opaque_alpha_mode = opaque;
         self.state = RendererState::Ready { surface, core };
 
         Ok(())
@@ -3956,6 +3959,18 @@ mod tests {
     };
     #[cfg(target_os = "linux")]
     use gpui::{DevicePixels, PlatformHeadlessRenderer, Scene};
+
+    #[test]
+    fn mailbox_preference_falls_back_on_fifo_only_surfaces() {
+        use wgpu::PresentMode::{Fifo, Mailbox};
+        let config = WgpuSurfaceConfig {
+            size: Default::default(),
+            transparent: false,
+            preferred_present_mode: Some(Mailbox),
+        };
+        assert_eq!(config.present_mode(&[Fifo, Mailbox]), Mailbox);
+        assert_eq!(config.present_mode(&[Fifo]), Fifo);
+    }
 
     #[cfg(target_os = "linux")]
     fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
