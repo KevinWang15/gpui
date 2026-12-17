@@ -1,8 +1,6 @@
 //! Overlays (Dialog, DropdownMenu, Popover, Toast, Tooltip), sortable Data Table, Badges,
 //! Avatars, Alerts, Progress, Spinner, Skeleton & EmptyState.
 
-use std::time::Duration;
-
 use gpui::components::*;
 use gpui::icons::{Icon, IconSize, LucideIcon};
 use gpui::{Context, FontWeight, IntoElement, div, prelude::*, px};
@@ -116,12 +114,8 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
         OverlayPresentation::InWindow => "in-window",
         OverlayPresentation::NativeWindow => "native",
     };
-    let toast_mode_val = match app.toast_presentation {
-        OverlayPresentation::InWindow => "in-window",
-        OverlayPresentation::NativeWindow => "native",
-    };
     let native_toast_count = app.native_toasts.active_count();
-    let total_active_toasts = app.toasts.len() + native_toast_count;
+    let draggable = app.toast_draggable;
 
     let snippet_code = {
         let dlg_part = match app.dialog_presentation {
@@ -136,11 +130,11 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
         };
         let toast_part = match app.toast_presentation {
             OverlayPresentation::InWindow => format!(
-                "// In-window cards can be moved independently\nself.toasts.push(ToastItem::new(id, \"Changes saved\").draggable(true));\ntoast_host(self.toasts.clone())\n    .position(ToastPosition::{:?})\n    .on_dismiss(cx.listener(|this, id, _, cx| this.toasts.retain(|t| t.id != *id)))",
+                "// Each card keeps its own drag setting\nself.toasts.push(ToastItem::new(id, \"Changes saved\").draggable({draggable}));\ntoast_host(self.toasts.clone())\n    .position(ToastPosition::{:?})\n    .on_dismiss(cx.listener(|this, id, _, cx| this.toasts.retain(|t| t.id != *id)))",
                 app.toast_position
             ),
             OverlayPresentation::NativeWindow => format!(
-                "// Dedicated Native OS Toast popups (WindowKind::PopUp)\nself.native_toasts\n    .position(ToastPosition::{:?})\n    .auto_dismiss({});\nself.native_toasts.push(ToastItem::new(id, \"Changes saved\").success().draggable(true), display_id, cx)?;\n// Custom persistent view + in-place update + automatic reflow on dismiss:\nself.native_toasts.push_view(id, NativeToastOptions::new(size(px(368.), px(88.))).draggable(true).auto_dismiss(None), build_view, cx)?;\nself.native_toasts.update_view::<MyToastView>(id, cx, |view, _, cx| {{ /* mutate */ cx.notify(); }});\nself.native_toasts.reflow(cx);",
+                "// Dedicated Native OS Toast popups (WindowKind::PopUp)\nself.native_toasts\n    .position(ToastPosition::{:?})\n    .auto_dismiss({});\nself.native_toasts.push(ToastItem::new(id, \"Changes saved\").success().draggable({draggable}), display_id, cx)?;\n// Custom persistent view + in-place update + automatic reflow on dismiss:\nself.native_toasts.push_view(alert_id, NativeToastOptions::new(size(px(368.), px(84.))).draggable({draggable}).auto_dismiss(None), build_view, cx)?;\nself.native_toasts.update_view::<MyToastView>(alert_id, cx, |view, _, cx| {{ /* mutate */ cx.notify(); }});\nself.native_toasts.reflow(cx);",
                 app.toast_position,
                 if app.toast_auto_dismiss {
                     "Some(Duration::from_secs(5))"
@@ -372,325 +366,7 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
                                                 ),
                                         ),
                                 )
-                                // Right Column: Toast Notifications controls
-                                .child(
-                                    v_stack()
-                                        .spacing(px(12.))
-                                        .child(
-                                            h_stack()
-                                                .justify_between()
-                                                .flex_wrap()
-                                                .spacing(px(8.))
-                                                .child(
-                                                    h_stack()
-                                                        .spacing(px(6.))
-                                                        .child(
-                                                            Icon::new(LucideIcon::BellRing)
-                                                                .size(IconSize::Sm)
-                                                                .color(theme.primary),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(13.5))
-                                                                .font_weight(FontWeight::SEMIBOLD)
-                                                                .child("Toast Notifications"),
-                                                        ),
-                                                )
-                                                .child(
-                                                    segmented_control(
-                                                        "toast-mode-seg",
-                                                        toast_mode_val,
-                                                    )
-                                                    .size(ComponentSize::Xs)
-                                                    .item(
-                                                        SegmentedItem::new(
-                                                            "in-window",
-                                                            "In-Window",
-                                                        )
-                                                        .icon(LucideIcon::Layers),
-                                                    )
-                                                    .item(
-                                                        SegmentedItem::new(
-                                                            "native",
-                                                            "Native OS Window",
-                                                        )
-                                                        .icon(LucideIcon::BellRing),
-                                                    )
-                                                    .on_change(cx.listener(|this, val: &gpui::SharedString, _, cx| {
-                                                        let mode = if val.as_ref() == "native" {
-                                                            OverlayPresentation::NativeWindow
-                                                        } else {
-                                                            OverlayPresentation::InWindow
-                                                        };
-                                                        this.toast_presentation = mode;
-                                                        this.log_event(
-                                                            "Toast Mode",
-                                                            mode.label(),
-                                                            cx,
-                                                        );
-                                                    })),
-                                                ),
-                                        )
-                                        .child(
-                                            h_stack()
-                                                .justify_between()
-                                                .flex_wrap()
-                                                .spacing(px(6.))
-                                                .child(label("Corner"))
-                                                .child(
-                                                    h_stack().spacing(px(4.)).children(
-                                                        [
-                                                            (ToastPosition::BottomRight, "BR"),
-                                                            (ToastPosition::TopRight, "TR"),
-                                                            (ToastPosition::BottomLeft, "BL"),
-                                                            (ToastPosition::TopLeft, "TL"),
-                                                        ]
-                                                        .into_iter()
-                                                        .enumerate()
-                                                        .map(|(i, (pos, short))| {
-                                                            button(("toast-pos", i))
-                                                                .size(ComponentSize::Xs)
-                                                                .outline()
-                                                                .selected(app.toast_position == pos)
-                                                                .label(short)
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        this.toast_position = pos;
-                                                                        this.native_toasts
-                                                                            .position(pos);
-                                                                        this.native_toasts
-                                                                            .reflow(cx);
-                                                                        this.log_event(
-                                                                            "Toast Corner",
-                                                                            pos.label(),
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                ))
-                                                        }),
-                                                    ),
-                                                ),
-                                        )
-                                        .when(
-                                            app.toast_presentation
-                                                == OverlayPresentation::NativeWindow,
-                                            |el| {
-                                                el.child(
-                                                    toggle(
-                                                        "toast-auto-dismiss",
-                                                        app.toast_auto_dismiss,
-                                                    )
-                                                    .size(ComponentSize::Sm)
-                                                    .label("Auto-dismiss after 5s")
-                                                    .description(
-                                                        "Off: native popups stay pinned until clicked or cleared.",
-                                                    )
-                                                    .on_change(cx.listener(|this, v, _, cx| {
-                                                        this.toast_auto_dismiss = *v;
-                                                        this.native_toasts.auto_dismiss(if *v {
-                                                            Some(Duration::from_secs(5))
-                                                        } else {
-                                                            None
-                                                        });
-                                                        cx.notify();
-                                                    })),
-                                                )
-                                            },
-                                        )
-                                        .child(
-                                            div()
-                                                .p(px(10.))
-                                                .rounded(theme.radius_md)
-                                                .bg(theme.surface_muted.opacity(0.6))
-                                                .border_1()
-                                                .border_color(theme.border)
-                                                .text_size(px(12.))
-                                                .text_color(theme.muted_foreground)
-                                                .child(match app.toast_presentation {
-                                                    OverlayPresentation::InWindow => {
-                                                        "Renders via deferred ToastHost inside the app viewport corner. Ideal for compact notifications tied strictly to this window."
-                                                    }
-                                                    OverlayPresentation::NativeWindow => {
-                                                        "Spawns tight-fitted non-activating OS popups (WindowKind::PopUp) anchored to the display corner — floats above all apps without stealing focus."
-                                                    }
-                                                }),
-                                        )
-                                        .child(
-                                            h_stack()
-                                                .flex_wrap()
-                                                .spacing(px(6.))
-                                                .child(
-                                                    button("t-info")
-                                                        .outline()
-                                                        .size(ComponentSize::Sm)
-                                                        .label("Info")
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.push_toast_on_display(
-                                                                    ToastVariant::Info,
-                                                                    "New version ready",
-                                                                    Some(
-                                                                        "Refresh to load GPUI 0.2.2.",
-                                                                    ),
-                                                                    window.display(cx).map(|d| d.id()),
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    button("t-ok")
-                                                        .outline()
-                                                        .size(ComponentSize::Sm)
-                                                        .label("Success")
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.push_toast_on_display(
-                                                                    ToastVariant::Success,
-                                                                    "Changes saved",
-                                                                    Some(
-                                                                        "Synced to workspace cleanly.",
-                                                                    ),
-                                                                    window.display(cx).map(|d| d.id()),
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    button("t-warn")
-                                                        .outline()
-                                                        .size(ComponentSize::Sm)
-                                                        .label("Warning")
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.push_toast_on_display(
-                                                                    ToastVariant::Warning,
-                                                                    "High memory usage",
-                                                                    Some(
-                                                                        "Atlas cache reached 82%.",
-                                                                    ),
-                                                                    window.display(cx).map(|d| d.id()),
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    button("t-err")
-                                                        .outline()
-                                                        .size(ComponentSize::Sm)
-                                                        .label("Destructive")
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.push_toast_on_display(
-                                                                    ToastVariant::Destructive,
-                                                                    "Connection lost",
-                                                                    Some(
-                                                                        "Retrying automatically...",
-                                                                    ),
-                                                                    window.display(cx).map(|d| d.id()),
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                                .when(total_active_toasts > 0, |el| {
-                                                    el.child(
-                                                        button("t-clear-all")
-                                                            .ghost()
-                                                            .size(ComponentSize::Sm)
-                                                            .leading_icon(LucideIcon::X)
-                                                            .label("Clear All")
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.dismiss_all_toasts(cx);
-                                                                },
-                                                            )),
-                                                    )
-                                                }),
-                                        )
-                                        .child(
-                                            v_stack()
-                                                .spacing(px(6.))
-                                                .pt(px(4.))
-                                                .child(label("Drag a popup out of the stack to make room for the others."))
-                                                .child(
-                                                    h_stack()
-                                                        .flex_wrap()
-                                                        .spacing(px(6.))
-                                                        .child(
-                                                            button("t-native-stack-3")
-                                                                .primary()
-                                                                .size(ComponentSize::Sm)
-                                                                .leading_icon(LucideIcon::Bell)
-                                                                .label("Stack 3 Persistent")
-                                                                .on_click(cx.listener(
-                                                                    |this, _, window, cx| {
-                                                                        let display_id = window
-                                                                            .display(cx)
-                                                                            .map(|d| d.id());
-                                                                        let parent =
-                                                                            window.window_handle();
-                                                                        this.push_native_toast_stack_demo(
-                                                                            display_id,
-                                                                            parent,
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                )),
-                                                        )
-                                                        .child(
-                                                            button("t-native-custom")
-                                                                .outline()
-                                                                .size(ComponentSize::Sm)
-                                                                .leading_icon(LucideIcon::Sparkles)
-                                                                .label("Push Custom Alert")
-                                                                .on_click(cx.listener(
-                                                                    |this, _, window, cx| {
-                                                                        let display_id = window
-                                                                            .display(cx)
-                                                                            .map(|d| d.id());
-                                                                        let parent =
-                                                                            window.window_handle();
-                                                                        this.push_custom_native_toast(
-                                                                            "Custom alert needs you",
-                                                                            "Click card to focus playground · × to dismiss",
-                                                                            ActivityState::Attention,
-                                                                            display_id,
-                                                                            parent,
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                )),
-                                                        )
-                                                        .child(
-                                                            button("t-native-reflow")
-                                                                .outline()
-                                                                .size(ComponentSize::Sm)
-                                                                .disabled(native_toast_count == 0)
-                                                                .label("Dismiss Bottom (Reflow)")
-                                                                .on_click(cx.listener(
-                                                                    |this, _, _, cx| {
-                                                                        this.dismiss_oldest_native_toast(cx);
-                                                                    },
-                                                                )),
-                                                        )
-                                                        .child(
-                                                            button("t-native-update")
-                                                                .outline()
-                                                                .size(ComponentSize::Sm)
-                                                                .disabled(native_toast_count == 0)
-                                                                .label("Update Top In-Place")
-                                                                .on_click(cx.listener(
-                                                                    |this, _, _, cx| {
-                                                                        this.update_newest_custom_native_toast(cx);
-                                                                    },
-                                                                )),
-                                                        ),
-                                                ),
-                                        ),
-                                ),
+                                .child(toast_controls(app, cx)),
                         )
                         .child(divider())
                         // Quick A/B comparison strip
@@ -1419,5 +1095,156 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
                                 ),
                         ),
                 ),
+        )
+}
+
+fn toast_controls(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl IntoElement {
+    let theme = cx.theme();
+    let native = app.toast_presentation == OverlayPresentation::NativeWindow;
+    let native_count = app.native_toasts.active_count();
+    let corners = [
+        (ToastPosition::TopLeft, LucideIcon::ArrowUpLeft),
+        (ToastPosition::TopRight, LucideIcon::ArrowUpRight),
+        (ToastPosition::BottomLeft, LucideIcon::ArrowDownLeft),
+        (ToastPosition::BottomRight, LucideIcon::ArrowDownRight),
+    ];
+    let examples = [
+        (
+            "Info",
+            ToastVariant::Info,
+            "Update available",
+            "Restart to apply the update.",
+        ),
+        (
+            "Success",
+            ToastVariant::Success,
+            "Changes saved",
+            "Your workspace is up to date.",
+        ),
+        (
+            "Warning",
+            ToastVariant::Warning,
+            "High memory usage",
+            "Atlas cache reached 82%.",
+        ),
+        (
+            "Error",
+            ToastVariant::Destructive,
+            "Connection lost",
+            "Reconnecting…",
+        ),
+    ];
+
+    v_stack()
+        .spacing(px(12.))
+        .child(
+            h_stack().justify_between().flex_wrap().spacing(px(8.))
+                .child(h_stack().spacing(px(6.))
+                    .child(Icon::new(LucideIcon::BellRing).size(IconSize::Sm).color(theme.primary))
+                    .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).child("Toast Notifications")))
+                .child(segmented_control("toast-mode-seg", if native { "native" } else { "in-window" })
+                    .size(ComponentSize::Xs)
+                    .item(SegmentedItem::new("in-window", "In-Window").icon(LucideIcon::Layers))
+                    .item(SegmentedItem::new("native", "Native OS Window").icon(LucideIcon::BellRing))
+                    .on_change(cx.listener(|this, val: &gpui::SharedString, _, cx| {
+                        this.toast_presentation = if val.as_ref() == "native" {
+                            OverlayPresentation::NativeWindow
+                        } else {
+                            OverlayPresentation::InWindow
+                        };
+                        this.log_event("Toast Mode", this.toast_presentation.label(), cx);
+                    }))),
+        )
+        .child(
+            h_stack().justify_between().flex_wrap().spacing(px(8.))
+                .child(toggle("toast-draggable", app.toast_draggable)
+                    .size(ComponentSize::Sm)
+                    .label("Draggable")
+                    .on_change(cx.listener(|this, enabled, _, cx| {
+                        this.toast_draggable = *enabled;
+                        cx.notify();
+                    })))
+                .child(
+                    h_stack().spacing(px(4.)).child(label("Corner"))
+                        .children(corners.into_iter().enumerate().map(|(i, (pos, icon))| {
+                            Button::icon(("toast-pos", i), icon)
+                                .size(ComponentSize::Sm)
+                                .outline()
+                                .selected(app.toast_position == pos)
+                                .tooltip_text(pos.label())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toast_position = pos;
+                                    this.native_toasts.position(pos).reflow(cx);
+                                    this.log_event("Toast Corner", pos.label(), cx);
+                                }))
+                        }))
+                ),
+        )
+        .child(
+            v_stack().spacing(px(8.)).p(px(12.)).rounded(theme.radius_md)
+                .bg(theme.surface_muted.opacity(0.6)).border_1().border_color(theme.border)
+                .child(
+                    h_stack().spacing(px(8.)).flex_wrap()
+                        .child(button("t-stack-3").primary().size(ComponentSize::Sm)
+                            .leading_icon(LucideIcon::Layers).label("Show 3 toasts")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let display = window.display(cx).map(|d| d.id());
+                                this.push_toast_stack_demo(display, window.window_handle(), cx);
+                            })))
+                        .child(button("t-clear-all").ghost().size(ComponentSize::Sm)
+                            .disabled(app.toasts.is_empty() && native_count == 0)
+                            .label("Clear all")
+                            .on_click(cx.listener(|this, _, _, cx| this.dismiss_all_toasts(cx)))),
+                )
+                .child(div().text_size(px(12.)).text_color(theme.muted_foreground)
+                    .child(if app.toast_draggable {
+                        "Drag the middle toast away, then change corners. Only the stack moves."
+                    } else {
+                        "New toasts stay in the stack. Existing toasts keep their settings."
+                    })),
+        )
+        .child(
+            h_stack().justify_between().flex_wrap().spacing(px(6.))
+                .child(label("Single toast"))
+                .when(native, |row| row.child(
+                    toggle("toast-auto-dismiss", app.toast_auto_dismiss)
+                        .size(ComponentSize::Sm).label("Auto-dismiss after 5s")
+                        .on_change(cx.listener(|this, enabled, _, cx| {
+                            this.toast_auto_dismiss = *enabled;
+                            cx.notify();
+                        }))
+                )),
+        )
+        .child(
+            h_stack().flex_wrap().spacing(px(6.)).children(
+                examples.into_iter().enumerate().map(|(i, (name, variant, title, desc))| {
+                    button(("toast-example", i)).outline().size(ComponentSize::Sm).label(name)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let display = window.display(cx).map(|d| d.id());
+                            this.push_toast_on_display(variant, title, Some(desc), display, cx);
+                        }))
+                })
+            ),
+        )
+        .when(native, |col| col
+            .child(label("Persistent native alerts"))
+            .child(
+                h_stack().spacing(px(6.)).flex_wrap()
+                    .child(button("t-native-custom").outline().size(ComponentSize::Sm)
+                        .label("Add alert")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.push_custom_native_toast(
+                                "Review requested", "Click to focus the Playground",
+                                ActivityState::Attention, window.display(cx).map(|d| d.id()),
+                                window.window_handle(), cx,
+                            );
+                        })))
+                    .child(button("t-native-update").outline().size(ComponentSize::Sm)
+                        .disabled(native_count == 0).label("Update latest alert")
+                        .on_click(cx.listener(|this, _, _, cx| this.update_newest_custom_native_toast(cx))))
+                    .child(button("t-native-reflow").outline().size(ComponentSize::Sm)
+                        .disabled(native_count == 0).label("Dismiss oldest")
+                        .on_click(cx.listener(|this, _, _, cx| this.dismiss_oldest_native_toast(cx)))),
+            )
         )
 }

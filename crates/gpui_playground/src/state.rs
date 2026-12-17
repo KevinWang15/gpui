@@ -130,7 +130,7 @@ impl Page {
                 "layout container grid stack scroll area scrollarea overflow scrollbar card divider tabs activity badge status accordion disclosure breadcrumb pagination drag drop freeform canvas snap align resize palette studio"
             }
             Self::OverlaysData => {
-                "dialog modal native os window popup popover dropdown menu toast notification persistent reflow custom tooltip table sort badge avatar alert progress spinner skeleton empty"
+                "dialog modal native os window popup popover dropdown menu draggable toast notification persistent stack reflow custom tooltip table sort badge avatar alert progress spinner skeleton empty"
             }
             Self::LucideIcons => "lucide icons svg gallery stroke search 2092",
             Self::Palette => "color palette swatch theme slate indigo emerald rose",
@@ -297,6 +297,7 @@ pub struct PlaygroundApp {
     pub active_native_dialog: Option<WindowHandle<DialogWindowView>>,
     pub toast_presentation: OverlayPresentation,
     pub toast_position: ToastPosition,
+    pub toast_draggable: bool,
     pub toast_auto_dismiss: bool,
     pub native_toasts: NativeToastManager,
     pub dropdown_open: bool,
@@ -3502,6 +3503,7 @@ impl PlaygroundApp {
             active_native_dialog: None,
             toast_presentation: OverlayPresentation::InWindow,
             toast_position: ToastPosition::BottomRight,
+            toast_draggable: true,
             toast_auto_dismiss: true,
             native_toasts,
             dropdown_open: false,
@@ -4429,19 +4431,7 @@ impl PlaygroundApp {
                     });
                 }
             });
-        match self.toast_presentation {
-            OverlayPresentation::InWindow => {
-                self.toasts.push(item);
-                if self.toasts.len() > 4 {
-                    self.toasts.remove(0);
-                }
-            }
-            OverlayPresentation::NativeWindow => {
-                self.native_toasts.position(self.toast_position);
-                let _ = self.native_toasts.push(item, None, cx);
-            }
-        }
-        cx.notify();
+        self.present_toast(item, None, cx);
     }
 
     pub fn open_dialog(&mut self, destructive: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -4561,10 +4551,21 @@ impl PlaygroundApp {
     ) {
         let id = self.next_toast_id;
         self.next_toast_id += 1;
-        let mut item = ToastItem::new(id, title).variant(variant).draggable(true);
+        let mut item = ToastItem::new(id, title).variant(variant);
         if let Some(desc) = description {
             item = item.description(desc.to_owned());
         }
+        self.present_toast(item, display_id, cx);
+    }
+
+    fn present_toast(
+        &mut self,
+        item: ToastItem,
+        display_id: Option<DisplayId>,
+        cx: &mut Context<Self>,
+    ) {
+        let id = item.id;
+        let item = item.draggable(self.toast_draggable);
         match self.toast_presentation {
             OverlayPresentation::InWindow => {
                 self.toasts.push(item);
@@ -4617,7 +4618,6 @@ impl PlaygroundApp {
         parent_window: AnyWindowHandle,
         cx: &mut Context<Self>,
     ) {
-        self.toast_presentation = OverlayPresentation::NativeWindow;
         let id = self.next_toast_id;
         self.next_toast_id += 1;
         let title = title.into();
@@ -4625,9 +4625,10 @@ impl PlaygroundApp {
         let manager = self.native_toasts.clone();
         self.native_toasts.position(self.toast_position);
         let options = NativeToastOptions::new(size(px(368.), px(84.)))
-            .draggable(true)
+            .draggable(self.toast_draggable)
             .display_id(display_id)
             .auto_dismiss(None);
+        let draggable = options.draggable;
         let view_title = title.clone();
         let view_subtitle = subtitle.clone();
         match self.native_toasts.push_view(
@@ -4636,6 +4637,7 @@ impl PlaygroundApp {
             move |_win, cx| {
                 cx.new(|_| PlaygroundCustomToastView {
                     toast_id: id,
+                    draggable,
                     title: view_title,
                     subtitle: view_subtitle,
                     state,
@@ -4659,8 +4661,8 @@ impl PlaygroundApp {
         }
     }
 
-    /// Pushes three stacked persistent native toasts so the user can test upward growth and reflow.
-    pub fn push_native_toast_stack_demo(
+    /// Leave the stack on screen so there is time to move a card and change corners.
+    pub fn push_toast_stack_demo(
         &mut self,
         display_id: Option<DisplayId>,
         parent_window: AnyWindowHandle,
@@ -4668,35 +4670,40 @@ impl PlaygroundApp {
     ) {
         let samples = [
             (
-                "Build worker needs you",
-                "Needs approval · Deploy release artifacts?",
+                "Approval needed",
+                "Deploy the new build to staging?",
                 ActivityState::Attention,
+                ToastVariant::Warning,
             ),
             (
-                "Review agent needs you",
-                "Finished turn · 3 findings ready",
-                ActivityState::Attention,
+                "Review complete",
+                "Three findings are ready to read.",
+                ActivityState::Ready,
+                ToastVariant::Success,
             ),
             (
-                "Sync task hit an error",
-                "Error · Reconnect timed out",
+                "Sync paused",
+                "The connection timed out.",
                 ActivityState::Error,
+                ToastVariant::Destructive,
             ),
         ];
-        for (title, subtitle, state) in samples {
-            self.push_custom_native_toast(title, subtitle, state, display_id, parent_window, cx);
+        for (title, subtitle, state, variant) in samples {
+            match self.toast_presentation {
+                OverlayPresentation::InWindow => {
+                    self.push_toast(variant, title, Some(subtitle), cx);
+                }
+                OverlayPresentation::NativeWindow => {
+                    self.push_custom_native_toast(title, subtitle, state, display_id, parent_window, cx);
+                }
+            }
         }
     }
 
-    /// Dismisses the oldest (anchor-most) native toast window to demonstrate automatic stack reflow.
+    /// A manually placed toast keeps its place in creation order.
     pub fn dismiss_oldest_native_toast(&mut self, cx: &mut Context<Self>) {
         if let Some(oldest) = self.native_toasts.active_ids().first().copied() {
             self.native_toasts.dismiss(oldest, cx);
-            self.log_event(
-                "Toast (Reflow)",
-                format!("dismissed bottom #{oldest}, reflowed remaining stack"),
-                cx,
-            );
         }
     }
 
@@ -4889,6 +4896,7 @@ fn region_badge(code: &'static str, accent: impl Into<Hsla>) -> impl IntoElement
 /// click-to-focus the parent window, and automatic stack reflow on dismiss.
 struct PlaygroundCustomToastView {
     toast_id: u64,
+    draggable: bool,
     title: SharedString,
     subtitle: SharedString,
     state: ActivityState,
@@ -4958,7 +4966,7 @@ impl gpui::Render for PlaygroundCustomToastView {
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .cursor(gpui::CursorStyle::OpenHand)
+                            .when(self.draggable, |el| el.cursor(gpui::CursorStyle::OpenHand))
                             .child(div().w(px(3.)).h(px(46.)).rounded_full().bg(accent))
                             .child(activity_badge(self.state).size(IconSize::Lg)),
                     )

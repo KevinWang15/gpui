@@ -178,10 +178,12 @@ Drag the body at least five logical pixels to take a card out of the stack. Othe
 
 ## Try Both Modes Live in the Playground
 
-Launch the developer playground and navigate to **Overlays, Table & Feedback**:
+Launch the Playground on **Overlays, Table & Feedback**.
 
 ```bash
-cargo run -p gpui_playground
+cargo run -p gpui_playground -- --page overlays
 ```
 
-Use the **In-Window / Native OS Window** segmented switchers for Modal Dialog and Toast Notifications to compare focus behavior, dragging dialogs beyond the main window, OS titlebar vs. borderless headers, corner stacking (`BR`, `TR`, `BL`, `TL`), and live Light/Dark theme switching across open OS windows.
+Under **Toast Notifications**, choose **In-Window** or **Native OS Window** and click **Show 3 toasts**. Drag the middle card away, then choose another corner. The two remaining cards move together. Turn off **Draggable** to add fixed cards alongside the movable ones.
+
+The dialog controls let you compare focus behavior, dragging outside the main window, and native versus custom title bars. Change the theme to see all open windows update together.

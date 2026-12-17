@@ -881,6 +881,26 @@ mod tests {
     }
 
     #[gpui::test]
+    fn toast_demo_keeps_the_selected_mode_and_existing_card_settings(cx: &mut TestAppContext) {
+        cx.update(init_components);
+        let window = cx.open_window(size(px(1360.), px(880.)), |_, cx| PlaygroundApp::new(cx));
+        window
+            .update(cx, |app, window, cx| {
+                app.page = Page::OverlaysData;
+                app.push_toast_stack_demo(None, window.window_handle(), cx);
+                assert_eq!(app.native_toasts.active_count(), 0);
+                assert_eq!(app.toasts.len(), 3);
+                assert!(app.toasts.iter().all(|t| t.draggable));
+                app.toast_draggable = false;
+                app.push_action_toast(cx);
+                assert!(app.toasts[..3].iter().all(|t| t.draggable));
+                assert!(!app.toasts[3].draggable);
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
     fn native_toast_dismiss_reflow_does_not_reenter_entity(cx: &mut TestAppContext) {
         cx.update(init_components);
         let window = cx.open_window(size(px(1360.), px(880.)), |_, cx| PlaygroundApp::new(cx));
@@ -890,7 +910,9 @@ mod tests {
             .update(cx, |app, window, cx| {
                 let display_id = window.display(cx).map(|d| d.id());
                 let parent = window.window_handle();
-                app.push_native_toast_stack_demo(display_id, parent, cx);
+                app.toast_presentation = OverlayPresentation::NativeWindow;
+                app.push_toast_stack_demo(display_id, parent, cx);
+                assert!(app.toasts.is_empty());
                 assert_eq!(app.native_toasts.active_count(), 3);
                 // Previously panicked because `dismiss()` invoked `on_dismiss` synchronously
                 // while `PlaygroundApp` was already mutably borrowed.
