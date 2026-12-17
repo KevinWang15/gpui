@@ -4561,7 +4561,7 @@ impl PlaygroundApp {
     ) {
         let id = self.next_toast_id;
         self.next_toast_id += 1;
-        let mut item = ToastItem::new(id, title).variant(variant);
+        let mut item = ToastItem::new(id, title).variant(variant).draggable(true);
         if let Some(desc) = description {
             item = item.description(desc.to_owned());
         }
@@ -4625,6 +4625,7 @@ impl PlaygroundApp {
         let manager = self.native_toasts.clone();
         self.native_toasts.position(self.toast_position);
         let options = NativeToastOptions::new(size(px(368.), px(84.)))
+            .draggable(true)
             .display_id(display_id)
             .auto_dismiss(None);
         let view_title = title.clone();
@@ -4957,6 +4958,7 @@ impl gpui::Render for PlaygroundCustomToastView {
                             .flex()
                             .items_center()
                             .gap(px(10.))
+                            .cursor(gpui::CursorStyle::OpenHand)
                             .child(div().w(px(3.)).h(px(46.)).rounded_full().bg(accent))
                             .child(activity_badge(self.state).size(IconSize::Lg)),
                     )

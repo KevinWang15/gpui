@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::icons::{Icon, IconSize, LucideIcon};
 use crate::{
     Animation, AnimationExt, AnyWindowHandle, App, Bounds, ClickEvent, Context, DisplayId,
     ElementId, Entity, FontWeight, Hsla, IntoElement, Pixels, Point, Render, RenderOnce,
@@ -13,9 +14,11 @@ use crate::{
     WindowCornerPreference, WindowDecorations, WindowKind, WindowOptions, deferred, div,
     ease_out_quint, point, prelude::*, px, size, transparent_black,
 };
-use crate::icons::{Icon, IconSize, LucideIcon};
 
 use super::theme::{ANIM_NORMAL, ActiveTheme, Theme};
+
+mod drag;
+pub use drag::draggable_toast;
 
 /// Screen or window corner where toast notifications appear.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -89,6 +92,8 @@ pub struct ToastItem {
     pub description: Option<SharedString>,
     /// Optional inline action button.
     pub action: Option<ToastAction>,
+    /// Allow dragging this card out of its stack. Disabled by default.
+    pub draggable: bool,
 }
 
 impl ToastItem {
@@ -100,7 +105,14 @@ impl ToastItem {
             title: title.into(),
             description: None,
             action: None,
+            draggable: false,
         }
+    }
+
+    /// Enables dragging in both a [`ToastHost`] and a [`NativeToastManager`].
+    pub fn draggable(mut self, draggable: bool) -> Self {
+        self.draggable = draggable;
+        self
     }
 
     /// Sets the semantic variant.
@@ -206,6 +218,8 @@ impl RenderOnce for Toast {
         let (accent, icon, spinning) = toast_accent(self.item.variant, &theme);
 
         let anim_id = (self.id.clone(), "toast-enter");
+        let draggable = self.item.draggable;
+        let drag_id = (self.id.clone(), "toast-drag");
         let icon_el = if spinning {
             Icon::new(icon).size(IconSize::Lg).color(accent).spin()
         } else {
@@ -213,7 +227,7 @@ impl RenderOnce for Toast {
         };
         let mut el = div()
             .id(self.id.clone())
-            .occlude()
+            .when(!draggable, |el| el.occlude())
             .flex()
             .flex_row()
             .items_start()
@@ -266,6 +280,9 @@ impl RenderOnce for Toast {
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(action_fg)
                                     .cursor_pointer()
+                                    .on_mouse_down(crate::MouseButton::Left, |_, w, _| {
+                                        w.prevent_default()
+                                    })
                                     .hover(move |s| s.bg(hover_bg))
                                     .on_click(move |_, window, cx| cb(window, cx))
                                     .child(action.label),
@@ -282,6 +299,7 @@ impl RenderOnce for Toast {
                         .p(px(4.))
                         .rounded(theme.radius_sm)
                         .cursor_pointer()
+                        .on_mouse_down(crate::MouseButton::Left, |_, w, _| w.prevent_default())
                         .hover(|s| s.bg(theme.surface_hover))
                         .on_click(move |ev, window, cx| handler(ev, window, cx))
                         .child(
@@ -292,13 +310,20 @@ impl RenderOnce for Toast {
                 )
             });
         crate::Refineable::refine(el.style(), &self.style);
-        el.with_animation(
+        let card = el.with_animation(
             anim_id,
             Animation::new(ANIM_NORMAL).with_easing(ease_out_quint()),
             |el, delta| el.opacity(delta).mr(px(-24.0 * (1.0 - delta))),
-        )
+        );
+        if draggable {
+            draggable_toast(drag_id, card).into_any_element()
+        } else {
+            card.into_any_element()
+        }
     }
 }
+
+const STACK_PRIORITY: usize = 60;
 
 /// Floating in-window notification stack rendered in a deferred overlay layer.
 ///
@@ -373,7 +398,7 @@ impl RenderOnce for ToastHost {
         }
 
         crate::Refineable::refine(stack.style(), &self.style);
-        deferred(stack).priority(60).into_any_element()
+        deferred(stack).priority(STACK_PRIORITY).into_any_element()
     }
 }
 
@@ -389,6 +414,8 @@ struct ActiveNativeToast {
     size: Size<Pixels>,
     display_id: Option<DisplayId>,
     window: AnyWindowHandle,
+    stacked: bool,
+    timer: Option<crate::Task<()>>,
 }
 
 /// Configuration for a custom native OS toast window hosted by [`NativeToastManager::push_view`].
@@ -401,6 +428,8 @@ pub struct NativeToastOptions {
     /// Optional per-toast override for automatic dismissal (`None` uses the manager default,
     /// `Some(None)` keeps the toast persistent, `Some(Some(d))` dismisses after `d`).
     pub auto_dismiss: Option<Option<Duration>>,
+    /// Allow dragging this popup out of the automatic stack. Disabled by default.
+    pub draggable: bool,
 }
 
 impl NativeToastOptions {
@@ -410,7 +439,14 @@ impl NativeToastOptions {
             size,
             display_id: None,
             auto_dismiss: None,
+            draggable: false,
         }
+    }
+
+    /// Enables dragging the custom view. Child controls can prevent the default press to opt out.
+    pub fn draggable(mut self, draggable: bool) -> Self {
+        self.draggable = draggable;
+        self
     }
 
     /// Anchors the toast to a specific display.
@@ -565,7 +601,7 @@ impl NativeToastManager {
         self.inner.borrow().active.iter().any(|t| t.id == id)
     }
 
-    /// Returns the ordered IDs of currently open OS toast windows (oldest/anchor-most first).
+    /// Returns the currently open toast IDs in creation order, including manually placed popups.
     pub fn active_ids(&self) -> Vec<u64> {
         self.inner.borrow().active.iter().map(|t| t.id).collect()
     }
@@ -614,7 +650,9 @@ impl NativeToastManager {
         let toast_h = px(NATIVE_TOAST_SLOT_HEIGHT + 12.0 + extra_h);
         let is_busy = item.variant == ToastVariant::Busy;
 
-        let mut options = NativeToastOptions::new(size(toast_w, toast_h)).display_id(display_id);
+        let mut options = NativeToastOptions::new(size(toast_w, toast_h))
+            .display_id(display_id)
+            .draggable(item.draggable);
         if is_busy {
             options = options.auto_dismiss(None);
         }
@@ -623,12 +661,7 @@ impl NativeToastManager {
         self.push_view(
             toast_id,
             options,
-            move |_window, cx| {
-                cx.new(|_| ToastWindowView {
-                    item,
-                    manager,
-                })
-            },
+            move |_window, cx| cx.new(|_| ToastWindowView { item, manager }),
             cx,
         )
     }
@@ -637,7 +670,7 @@ impl NativeToastManager {
     ///
     /// The window floats above other desktop windows (`always_on_top: true`), does not steal
     /// OS focus (`non_activating: true`, `focus: false`), skips the taskbar, and automatically
-    /// participates in stack reflow whenever any toast is dismissed or evicted.
+    /// participates in stack reflow until dragged out of the stack.
     pub fn push_view<V: Render + 'static>(
         &self,
         toast_id: u64,
@@ -656,7 +689,9 @@ impl NativeToastManager {
         };
         if let Some(old) = evicted {
             let _ = old.window.update(cx, |_, window, _| window.remove_window());
-            self.reflow(cx);
+            if old.stacked {
+                self.reflow(cx);
+            }
         }
 
         let display = options
@@ -674,7 +709,7 @@ impl NativeToastManager {
             let sizes: Vec<Size<Pixels>> = inner
                 .active
                 .iter()
-                .filter(|t| t.display_id == resolved_display_id)
+                .filter(|t| t.stacked && t.display_id == resolved_display_id)
                 .map(|t| t.size)
                 .collect();
             (
@@ -688,9 +723,15 @@ impl NativeToastManager {
 
         let mut all_sizes = existing_sizes;
         all_sizes.push(options.size);
-        let origin = compute_native_toast_origins(position, visible_bounds, margin, gap, &all_sizes)
-            .pop()
-            .unwrap_or_else(|| point(visible_bounds.origin.x + margin, visible_bounds.origin.y + margin));
+        let origin =
+            compute_native_toast_origins(position, visible_bounds, margin, gap, &all_sizes)
+                .pop()
+                .unwrap_or_else(|| {
+                    point(
+                        visible_bounds.origin.x + margin,
+                        visible_bounds.origin.y + margin,
+                    )
+                });
 
         let window_options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(origin, options.size))),
@@ -714,6 +755,14 @@ impl NativeToastManager {
 
         let manager_for_close = self.clone();
         let handle = cx.open_window(window_options, move |window, cx| {
+            if options.draggable {
+                window.root_frame = Some(
+                    cx.new(|_| {
+                        drag::popup_frame(manager_for_close.clone(), toast_id, auto_dismiss)
+                    })
+                    .into(),
+                );
+            }
             window.on_window_should_close(cx, move |_, cx| {
                 manager_for_close.detach_entry(toast_id, cx);
                 true
@@ -726,23 +775,48 @@ impl NativeToastManager {
             size: options.size,
             display_id: resolved_display_id,
             window: handle.into(),
+            stacked: true,
+            timer: None,
         });
 
-        if let Some(delay) = auto_dismiss {
-            let manager_timer = self.clone();
-            cx.spawn(async move |cx| {
-                cx.background_executor().timer(delay).await;
-                cx.update(|cx| {
-                    manager_timer.dismiss(toast_id, cx);
-                });
-            })
-            .detach();
-        }
-
+        self.schedule_dismiss(toast_id, auto_dismiss, cx);
         Ok(toast_id)
     }
 
-    /// Recalculates and updates the screen position of every active OS toast window so
+    fn schedule_dismiss(&self, id: u64, delay: Option<Duration>, cx: &mut App) {
+        let Some(delay) = delay else { return };
+        let manager = Rc::downgrade(&self.inner);
+        if let Some(toast) = self
+            .inner
+            .borrow_mut()
+            .active
+            .iter_mut()
+            .find(|t| t.id == id)
+        {
+            toast.timer = Some(cx.spawn(async move |cx| {
+                cx.background_executor().timer(delay).await;
+                if let Some(inner) = manager.upgrade() {
+                    cx.update(|cx| Self { inner }.dismiss(id, cx));
+                }
+            }));
+        }
+    }
+
+    fn begin_drag(&self, id: u64, cx: &mut App) {
+        let was_stacked = {
+            let mut inner = self.inner.borrow_mut();
+            let Some(toast) = inner.active.iter_mut().find(|t| t.id == id) else {
+                return;
+            };
+            toast.timer = None;
+            std::mem::replace(&mut toast.stacked, false)
+        };
+        if was_stacked {
+            self.reflow(cx);
+        }
+    }
+
+    /// Recalculates and updates the screen position of every automatically placed toast so
     /// the stack closes any gaps left by dismissed or evicted toasts.
     pub fn reflow(&self, cx: &mut App) {
         let (position, margin, gap, snapshot) = {
@@ -750,6 +824,7 @@ impl NativeToastManager {
             let snapshot: Vec<(Option<DisplayId>, Size<Pixels>, AnyWindowHandle)> = inner
                 .active
                 .iter()
+                .filter(|t| t.stacked)
                 .map(|t| (t.display_id, t.size, t.window))
                 .collect();
             (inner.position, inner.margin, inner.gap, snapshot)
@@ -799,41 +874,25 @@ impl NativeToastManager {
         self.detach_entry(id, cx);
     }
 
-    fn detach_entry(&self, id: u64, cx: &mut App) {
-        let (existed, on_dismiss) = {
+    fn detach_entry(&self, id: u64, cx: &mut App) -> Option<AnyWindowHandle> {
+        let (entry, on_dismiss) = {
             let mut inner = self.inner.borrow_mut();
-            let existed = if let Some(pos) = inner.active.iter().position(|t| t.id == id) {
-                inner.active.remove(pos);
-                true
-            } else {
-                false
-            };
-            (existed, if existed { inner.on_dismiss.clone() } else { None })
+            let index = inner.active.iter().position(|t| t.id == id)?;
+            (inner.active.remove(index), inner.on_dismiss.clone())
         };
-        if existed {
+        if entry.stacked {
             self.reflow(cx);
         }
         if let Some(cb) = on_dismiss {
             cx.defer(move |cx| cb(id, cx));
         }
+        Some(entry.window)
     }
 
-    /// Dismisses the native OS toast window matching `id` if it is still open and reflows
-    /// the remaining toasts.
+    /// Dismisses the native OS toast window matching `id` if it is still open.
     pub fn dismiss(&self, id: u64, cx: &mut App) {
-        let removed = {
-            let mut inner = self.inner.borrow_mut();
-            let pos = inner.active.iter().position(|t| t.id == id);
-            pos.map(|idx| (inner.active.remove(idx), inner.on_dismiss.clone()))
-        };
-        if let Some((entry, on_dismiss)) = removed {
-            let _ = entry
-                .window
-                .update(cx, |_, window, _| window.remove_window());
-            self.reflow(cx);
-            if let Some(cb) = on_dismiss {
-                cx.defer(move |cx| cb(id, cx));
-            }
+        if let Some(handle) = self.detach_entry(id, cx) {
+            let _ = handle.update(cx, |_, window, _| window.remove_window());
         }
     }
 
@@ -941,6 +1000,9 @@ impl Render for ToastWindowView {
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(act_fg)
                                             .cursor_pointer()
+                                            .on_mouse_down(crate::MouseButton::Left, |_, w, _| {
+                                                w.prevent_default()
+                                            })
                                             .hover(move |s| s.bg(act_hover))
                                             .on_click(move |_, window, cx| cb(window, cx))
                                             .child(action.label),
@@ -956,6 +1018,7 @@ impl Render for ToastWindowView {
                             .p(px(4.))
                             .rounded(theme.radius_sm)
                             .cursor_pointer()
+                            .on_mouse_down(crate::MouseButton::Left, |_, w, _| w.prevent_default())
                             .hover(move |s| s.bg(hover_bg))
                             .on_click(move |_, window, cx| {
                                 // Detach tracking first, then close `window` directly to avoid
@@ -981,6 +1044,191 @@ impl Render for ToastWindowView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        MouseButton::Left, TestAppContext, VisualTestContext, components::init_components,
+    };
+    use std::cell::Cell;
+
+    fn popup(manager: &NativeToastManager, id: u64, cx: &TestAppContext) -> VisualTestContext {
+        let handle = manager
+            .inner
+            .borrow()
+            .active
+            .iter()
+            .find(|t| t.id == id)
+            .unwrap()
+            .window;
+        VisualTestContext::from_window(handle, cx)
+    }
+
+    #[gpui::test]
+    fn native_toast_drag_frees_slot_and_preserves_clicks(cx: &mut TestAppContext) {
+        struct Card(Rc<Cell<usize>>);
+        impl Render for Card {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let clicks = self.0.clone();
+                div()
+                    .id("card")
+                    .size_full()
+                    .on_click(move |_, _, _| clicks.set(clicks.get() + 1))
+            }
+        }
+        let clicks = Rc::new(Cell::new(0));
+        let manager = NativeToastManager::new();
+        manager.auto_dismiss(None);
+        let push = |id, cx: &mut App| {
+            manager
+                .push_view(
+                    id,
+                    NativeToastOptions::new(size(px(300.), px(80.))).draggable(id != 1),
+                    |_, cx| cx.new(|_| Card(clicks.clone())),
+                    cx,
+                )
+                .unwrap();
+        };
+        cx.update(|cx| {
+            init_components(cx);
+            for id in 1..=3 {
+                push(id, cx);
+            }
+        });
+        cx.run_until_parked();
+        let mut first = popup(&manager, 1, cx);
+        let mut middle = popup(&manager, 2, cx);
+        let mut last = popup(&manager, 3, cx);
+        let origin = |v: &mut VisualTestContext| v.update(|w, _| w.bounds().origin);
+        let slots = [origin(&mut first), origin(&mut middle), origin(&mut last)];
+        let p = point(px(90.), px(35.));
+        let delta = point(px(-440.), px(-60.));
+        first.simulate_mouse_down(p, Left, Default::default());
+        first.simulate_mouse_move(p + delta, Left, Default::default());
+        first.simulate_mouse_up(p + delta, Left, Default::default());
+        assert_eq!(origin(&mut first), slots[0], "fixed by default");
+        middle.simulate_mouse_down(p, Left, Default::default());
+        middle.simulate_mouse_move(p + point(px(2.), px(1.)), Left, Default::default());
+        middle.simulate_mouse_up(p, Left, Default::default());
+        assert_eq!(clicks.get(), 1);
+        assert_eq!(origin(&mut last), slots[2]);
+
+        middle.simulate_mouse_down(p, Left, Default::default());
+        middle.simulate_mouse_move(p + delta, Left, Default::default());
+        assert_eq!(origin(&mut middle), slots[1] + delta);
+        assert_eq!(origin(&mut last), slots[1], "gap closes during drag");
+        // The popup followed the pointer. Release over the same clickable content.
+        middle.simulate_mouse_up(p, Left, Default::default());
+        assert_eq!(clicks.get(), 1, "a drag must not activate the card");
+        cx.update(|cx| {
+            push(4, cx);
+            assert!(manager.update_view::<Card>(2, cx, |_, _, cx| cx.notify()));
+        });
+        assert_eq!(origin(&mut popup(&manager, 4, cx)), slots[2]);
+        cx.update(|cx| manager.dismiss(1, cx));
+        assert_eq!(origin(&mut last), slots[0]);
+        assert_eq!(origin(&mut middle), slots[1] + delta);
+        assert_eq!(manager.active_ids(), vec![2, 3, 4]);
+        middle.simulate_click(p, Default::default());
+        assert_eq!(clicks.get(), 2);
+        cx.update(|cx| manager.dismiss_all(cx));
+        assert_eq!(cx.read(|cx| cx.windows().len()), 0);
+    }
+
+    #[gpui::test]
+    fn in_window_toast_leaves_the_stack_and_tracks_the_grab_point(cx: &mut TestAppContext) {
+        struct Cards;
+        impl Render for Cards {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let card = |id: &'static str| {
+                    draggable_toast(
+                        id,
+                        div()
+                            .w(px(220.))
+                            .h(px(60.))
+                            .debug_selector(move || id.into()),
+                    )
+                };
+                div().size_full().child(
+                    div()
+                        .absolute()
+                        .bottom(px(15.))
+                        .right(px(15.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(card("upper"))
+                        .child(card("lower")),
+                )
+            }
+        }
+        let (_, v) = cx.add_window_view(|_, _| Cards);
+        v.run_until_parked();
+        let lower = v.debug_bounds("lower").unwrap();
+        let upper = v.debug_bounds("upper").unwrap();
+        let p = lower.origin + point(px(92.), px(40.));
+        let q = point(px(180.), px(240.));
+        v.simulate_mouse_down(p, Left, Default::default());
+        v.simulate_mouse_move(q, Left, Default::default());
+        v.simulate_mouse_up(q, Left, Default::default());
+        assert_ne!(upper, lower);
+        assert_eq!(v.debug_bounds("upper").unwrap(), lower);
+        let moved = v.debug_bounds("lower").unwrap();
+        assert_eq!(moved.origin, q - (p - lower.origin));
+        assert_eq!(moved.size, lower.size);
+        v.simulate_mouse_down(q, Left, Default::default());
+        v.simulate_mouse_move(point(px(-100.), px(-200.)), Left, Default::default());
+        v.simulate_mouse_up(Point::default(), Left, Default::default());
+        assert_eq!(v.debug_bounds("lower").unwrap().origin, Point::default());
+        assert_eq!(v.debug_bounds("upper").unwrap(), lower);
+    }
+
+    #[gpui::test]
+    fn native_toast_action_and_close_keep_their_clicks(cx: &mut TestAppContext) {
+        let manager = NativeToastManager::new();
+        let clicks = Rc::new(Cell::new(0));
+        let count = clicks.clone();
+        cx.update(|cx| {
+            init_components(cx);
+            let item = ToastItem::new(1, "Saved")
+                .draggable(true)
+                .description("file.txt")
+                .action("Show file", move |_, _| count.set(count.get() + 1));
+            manager.push(item, None, cx).unwrap();
+        });
+        cx.run_until_parked();
+        let mut toast = popup(&manager, 1, cx);
+        let bounds = toast.update(|w, _| w.bounds());
+        let action = point(px(100.), px(83.));
+        toast.simulate_mouse_down(action, Left, Default::default());
+        toast.simulate_mouse_move(point(px(110.), px(83.)), Left, Default::default());
+        toast.simulate_mouse_up(action, Left, Default::default());
+        assert_eq!(clicks.get(), 1);
+        assert_eq!(bounds, toast.update(|w, _| w.bounds()));
+        toast.simulate_click(point(px(338.), px(58.)), Default::default());
+        assert!(!manager.contains(1));
+    }
+
+    #[gpui::test]
+    fn native_toast_drag_pauses_timeout_and_clamps_to_work_area(cx: &mut TestAppContext) {
+        let manager = NativeToastManager::new();
+        cx.update(|cx| {
+            init_components(cx);
+            manager
+                .push(ToastItem::new(1, "Saved").draggable(true), None, cx)
+                .unwrap();
+        });
+        cx.run_until_parked();
+        let mut toast = popup(&manager, 1, cx);
+        let p = point(px(30.), px(40.));
+        toast.simulate_mouse_down(p, Left, Default::default());
+        toast.simulate_mouse_move(point(px(-3000.), px(-3000.)), Left, Default::default());
+        assert_eq!(toast.update(|w, _| w.bounds().origin), Point::default());
+        cx.background_executor.advance_clock(Duration::from_secs(6));
+        assert!(manager.contains(1));
+        toast.simulate_mouse_up(p, Left, Default::default());
+        cx.background_executor.advance_clock(Duration::from_secs(4));
+        assert!(manager.contains(1));
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        assert!(!manager.contains(1));
+    }
 
     #[test]
     fn compute_native_toast_origins_grows_upwards_from_bottom_right_and_reflows() {
@@ -993,13 +1241,8 @@ mod tests {
             size(px(360.), px(80.)),
         ];
 
-        let origins = compute_native_toast_origins(
-            ToastPosition::BottomRight,
-            visible,
-            margin,
-            gap,
-            &sizes,
-        );
+        let origins =
+            compute_native_toast_origins(ToastPosition::BottomRight, visible, margin, gap, &sizes);
         // x = 1920 - 360 - 20 = 1540
         // y[0] = 1040 - 20 - 80 = 940
         // y[1] = 1040 - 20 - 96 - (80 + 10) = 834

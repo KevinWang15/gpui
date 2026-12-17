@@ -286,7 +286,7 @@ pub use time_range::{
 pub use timeline::{Timeline, TimelineItem, TimelineMode, TimelineTone, timeline};
 pub use toast::{
     NativeToastManager, NativeToastOptions, Toast, ToastAction, ToastHost, ToastItem,
-    ToastPosition, ToastVariant, ToastWindowView, toast_host,
+    ToastPosition, ToastVariant, ToastWindowView, draggable_toast, toast_host,
 };
 pub use toggle::{Switch, Toggle, ToggleButton, ToggleGroup, switch, toggle, toggle_group};
 pub use tooltip::Tooltip;

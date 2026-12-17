@@ -1569,6 +1569,20 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().content_size()
     }
 
+    fn raise_popup(&self) {
+        let state = self.0.lock();
+        let native = state.native_window;
+        let closed = state.closed.clone();
+        state
+            .foreground_executor
+            .spawn(async move {
+                if_window_not_closed(closed, || unsafe {
+                    let _: () = msg_send![native, orderFrontRegardless];
+                })
+            })
+            .detach();
+    }
+
     fn move_on_display(&mut self, display: &dyn PlatformDisplay, offset: Point<Pixels>) -> bool {
         let Some(screen) = MacDisplay::find_by_id(display.id()).and_then(|d| d.get_nsscreen())
         else {

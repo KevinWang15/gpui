@@ -1483,6 +1483,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn move_on_display(&mut self, _display: &dyn PlatformDisplay, _offset: Point<Pixels>) -> bool {
         false
     }
+    /// Bring a popup above its siblings without taking keyboard focus.
+    /// Backends that already raise topmost popups on move need no extra work.
+    fn raise_popup(&self) {}
     /// Atomically moves and resizes the window on `display` (in `display`-local logical pixels)
     /// without stealing activation when `activate` is `false`. Handles cross-DPI monitor hops.
     fn set_bounds_on_display(

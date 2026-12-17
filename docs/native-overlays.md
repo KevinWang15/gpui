@@ -149,6 +149,7 @@ let display_id = window.display(cx).map(|d| d.id());
 native_toasts.push(
     ToastItem::new(next_id, "Changes saved")
         .description("Synced to workspace cleanly.")
+        .draggable(true)
         .success(),
     display_id,
     cx,
@@ -166,6 +167,12 @@ window.on_window_should_close(cx, move |_, cx| {
 - Evicts and closes the oldest popup window when `max_visible` is exceeded.
 - Schedules per-toast auto-dismiss timers via `cx.spawn` when `auto_dismiss(Some(duration))` is active.
 - Closes individual toasts cleanly without re-entrant window borrows when clicked via `×` or `manager.dismiss(id, cx)`.
+
+### Draggable toasts
+
+Dragging is opt-in per notification. Use `ToastItem::draggable(true)` for either presentation or `NativeToastOptions::draggable(true)` for a custom popup. For a custom in-window card, place `draggable_toast(id, card)` inside the positioned container and use a fresh ID for each notification.
+
+Drag the body at least five logical pixels to take a card out of the stack. Other cards close the gap and future placements ignore it. The moved card keeps its ID and still counts toward the native popup limit. Native timeouts restart on release. Custom controls can call `window.prevent_default()` on left mouse down to keep the gesture for themselves. On Wayland the compositor controls popup placement.
 
 ---
 

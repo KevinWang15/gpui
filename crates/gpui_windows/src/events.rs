@@ -554,6 +554,12 @@ impl WindowsWindowInner {
                 .set(Some(callback));
         }
 
+        // During capture real moves keep arriving outside the window. A synthetic
+        // move with no button here would end a fast drag as the pointer leaves.
+        if unsafe { GetCapture() } == handle {
+            return Some(0);
+        }
+
         // Hover is hit-tested against the last mouse position seen, which on
         // leaving is still inside the window, so hover styles and the cursor
         // shape stayed. Report where the mouse is now (outside).

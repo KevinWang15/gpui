@@ -136,11 +136,11 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
         };
         let toast_part = match app.toast_presentation {
             OverlayPresentation::InWindow => format!(
-                "// In-Window ToastHost overlay\ntoast_host(self.toasts.clone())\n    .position(ToastPosition::{:?})\n    .on_dismiss(cx.listener(|this, id, _, cx| this.toasts.retain(|t| t.id != *id)))",
+                "// In-window cards can be moved independently\nself.toasts.push(ToastItem::new(id, \"Changes saved\").draggable(true));\ntoast_host(self.toasts.clone())\n    .position(ToastPosition::{:?})\n    .on_dismiss(cx.listener(|this, id, _, cx| this.toasts.retain(|t| t.id != *id)))",
                 app.toast_position
             ),
             OverlayPresentation::NativeWindow => format!(
-                "// Dedicated Native OS Toast popups (WindowKind::PopUp)\nself.native_toasts\n    .position(ToastPosition::{:?})\n    .auto_dismiss({});\nself.native_toasts.push(ToastItem::new(id, \"Changes saved\").success(), display_id, cx)?;\n// Custom persistent view + in-place update + automatic reflow on dismiss:\nself.native_toasts.push_view(id, NativeToastOptions::new(size(px(368.), px(88.))).auto_dismiss(None), build_view, cx)?;\nself.native_toasts.update_view::<MyToastView>(id, cx, |view, _, cx| {{ /* mutate */ cx.notify(); }});\nself.native_toasts.reflow(cx);",
+                "// Dedicated Native OS Toast popups (WindowKind::PopUp)\nself.native_toasts\n    .position(ToastPosition::{:?})\n    .auto_dismiss({});\nself.native_toasts.push(ToastItem::new(id, \"Changes saved\").success().draggable(true), display_id, cx)?;\n// Custom persistent view + in-place update + automatic reflow on dismiss:\nself.native_toasts.push_view(id, NativeToastOptions::new(size(px(368.), px(88.))).draggable(true).auto_dismiss(None), build_view, cx)?;\nself.native_toasts.update_view::<MyToastView>(id, cx, |view, _, cx| {{ /* mutate */ cx.notify(); }});\nself.native_toasts.reflow(cx);",
                 app.toast_position,
                 if app.toast_auto_dismiss {
                     "Some(Duration::from_secs(5))"
@@ -614,7 +614,7 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
                                             v_stack()
                                                 .spacing(px(6.))
                                                 .pt(px(4.))
-                                                .child(label("NativeToastManager: Persistent, Custom View & Reflow"))
+                                                .child(label("Drag a popup out of the stack to make room for the others."))
                                                 .child(
                                                     h_stack()
                                                         .flex_wrap()

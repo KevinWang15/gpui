@@ -512,11 +512,12 @@ impl X11WindowState {
             id
         };
 
+        let popup = params.kind == WindowKind::PopUp;
         let win_aux = xproto::CreateWindowAux::new()
             // https://stackoverflow.com/questions/43218127/x11-xlib-xcb-creating-a-window-requires-border-pixel-if-specifying-colormap-wh
             .border_pixel(visual_set.black_pixel)
             .colormap(colormap)
-            .override_redirect((params.kind == WindowKind::PopUp) as u32)
+            .override_redirect(popup as u32)
             .event_mask(
                 xproto::EventMask::EXPOSURE
                     | xproto::EventMask::STRUCTURE_NOTIFY
@@ -538,6 +539,9 @@ impl X11WindowState {
             bounds.size.height = 600.into();
         }
 
+        // Override-redirect popups bypass the window manager. Their initial
+        // position must match move_on_display exactly, including on reflow.
+        let initial_x = bounds.origin.x.0 + if popup { 0 } else { 2 };
         check_reply(
             || {
                 format!(
@@ -545,7 +549,7 @@ impl X11WindowState {
                     visual.depth,
                     x_window,
                     visual_set.root,
-                    bounds.origin.x.0 + 2,
+                    initial_x,
                     bounds.origin.y.0,
                     bounds.size.width.0,
                     bounds.size.height.0
@@ -555,7 +559,7 @@ impl X11WindowState {
                 visual.depth,
                 x_window,
                 visual_set.root,
-                (bounds.origin.x.0 + 2) as i16,
+                initial_x as i16,
                 bounds.origin.y.0 as i16,
                 bounds.size.width.0 as u16,
                 bounds.size.height.0 as u16,
@@ -581,7 +585,7 @@ impl X11WindowState {
             )?;
 
             let reply = get_reply(|| "X11 GetGeometry failed.", xcb.get_geometry(x_window))?;
-            if reply.x == 0 && reply.y == 0 {
+            if !popup && reply.x == 0 && reply.y == 0 {
                 bounds.origin.x.0 += 2;
                 // Work around a bug where our rendered content appears
                 // outside the window bounds when opened at the default position
@@ -1466,6 +1470,16 @@ impl PlatformWindow for X11Window {
         // (bounds.size is already divided by scale_factor in set_bounds), so no further
         // division is needed here. This matches the Wayland implementation.
         self.0.state.borrow().content_size()
+    }
+
+    fn raise_popup(&self) {
+        let config = xproto::ConfigureWindowAux::new().stack_mode(xproto::StackMode::ABOVE);
+        check_reply(
+            || "X11 ConfigureWindow raise failed.",
+            self.0.xcb.configure_window(self.0.x_window, &config),
+        )
+        .log_err();
+        xcb_flush(&self.0.xcb);
     }
 
     fn move_on_display(
