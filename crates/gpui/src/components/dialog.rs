@@ -945,3 +945,84 @@ impl Render for DialogWindowView {
         root
     }
 }
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use super::*;
+    use crate::components::{SelectOption, SelectState, init_components, select};
+    use crate::{Context, Entity, Modifiers, TestAppContext, point};
+
+    struct DialogWithSelect {
+        open: bool,
+        select_state: Entity<SelectState<&'static str>>,
+    }
+
+    impl Render for DialogWithSelect {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(
+                dialog("test-dlg", self.open)
+                    .title("Test Dialog")
+                    .on_close(cx.listener(|this, _, _, cx| {
+                        this.open = false;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .debug_selector(|| "SELECT_TRIGGER_HOST".to_string())
+                            .child(select(&self.select_state)),
+                    ),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn select_inside_dialog_opens_above_dialog_and_selects_option(cx: &mut TestAppContext) {
+        cx.update(|cx| init_components(cx));
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let select_state = cx.new(|cx| {
+                SelectState::new(
+                    vec![
+                        SelectOption::new("alice", "Alice"),
+                        SelectOption::new("bob", "Bob"),
+                    ],
+                    cx,
+                )
+                .default_value("alice")
+            });
+            DialogWithSelect {
+                open: true,
+                select_state,
+            }
+        });
+        cx.run_until_parked();
+
+        // Find the select trigger's rendered bounds and click it.
+        let trigger_bounds = cx
+            .update(|window, _| window.rendered_frame.debug_bounds.get("SELECT_TRIGGER_HOST").copied())
+            .expect("SELECT_TRIGGER_HOST bounds");
+        cx.simulate_click(trigger_bounds.center(), Modifiers::none());
+        cx.run_until_parked();
+
+        // Select menu must be open AND its deferred draw must be ordered AFTER Dialog's deferred draw!
+        let (is_open, dlg_open) = view.read_with(cx, |v, cx| (v.select_state.read(cx).is_open(), v.open));
+        assert!(dlg_open, "dialog should stay open when clicking select trigger");
+        assert!(is_open, "select menu should open inside dialog");
+
+        // Click the second option ("Bob") directly below the trigger (menu opens 4px below trigger,
+        // 4px top padding, ~36px per option -> first option center ~+26px, second ~+62px).
+        let second_option_pt = point(
+            trigger_bounds.center().x,
+            trigger_bounds.bottom() + px(58.),
+        );
+        cx.simulate_click(second_option_pt, Modifiers::none());
+        cx.run_until_parked();
+
+        let (selected, is_open_after, dlg_open_after) = view.read_with(cx, |v, cx| {
+            let st = v.select_state.read(cx);
+            (st.selected_value().copied(), st.is_open(), v.open)
+        });
+        assert!(dlg_open_after, "dialog should stay open after choosing an option");
+        assert!(!is_open_after, "select menu should close after choosing an option");
+        assert_eq!(selected, Some("bob"), "clicking option in select inside dialog must select Bob");
+    }
+}

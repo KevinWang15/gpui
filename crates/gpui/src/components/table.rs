@@ -388,7 +388,7 @@ fn render_table_header(
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.muted_foreground)
             .when_some(col.width, |el, w| el.w(w).flex_shrink_0().overflow_hidden())
-            .when(col.width.is_none(), |el| el.flex_1().min_w_0())
+            .when(col.width.is_none(), |el| el.flex_1().min_w_0().overflow_hidden())
             .when(col.align == TableAlign::Center, |el| el.justify_center())
             .when(col.align == TableAlign::Right, |el| el.justify_end())
             .when(can_sort, |el| {
@@ -618,7 +618,7 @@ impl RenderOnce for Table {
                             .px(pad_x)
                             .py(pad_y)
                             .when_some(col.width, |el, w| el.w(w).flex_shrink_0().overflow_hidden())
-                            .when(col.width.is_none(), |el| el.flex_1().min_w_0())
+                            .when(col.width.is_none(), |el| el.flex_1().min_w_0().overflow_hidden())
                             .when(col.align == TableAlign::Center, |el| el.justify_center())
                             .when(col.align == TableAlign::Right, |el| {
                                 el.justify_end().font_features(tabular_numerals())
@@ -833,6 +833,7 @@ impl RenderOnce for VirtualTable {
                                 .items_center()
                                 .w_full()
                                 .h(row_height)
+                                .overflow_hidden()
                                 .bg(row_bg)
                                 .text_size(px(13.))
                                 .text_color(theme.foreground)
@@ -851,7 +852,9 @@ impl RenderOnce for VirtualTable {
                                         .when_some(col.width, |el, w| {
                                             el.w(w).flex_shrink_0().overflow_hidden()
                                         })
-                                        .when(col.width.is_none(), |el| el.flex_1().min_w_0())
+                                        .when(col.width.is_none(), |el| {
+                                            el.flex_1().min_w_0().overflow_hidden()
+                                        })
                                         .when(col.align == TableAlign::Center, |el| {
                                             el.justify_center()
                                         })

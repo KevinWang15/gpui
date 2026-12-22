@@ -408,7 +408,7 @@ impl RenderOnce for StatusBar {
             .justify_between()
             .gap(px(12.))
             .flex_shrink_0()
-            .bg(theme.surface_muted.opacity(0.65))
+            .bg(theme.surface)
             .text_size(px(11.5))
             .text_color(theme.muted_foreground)
             .when(self.bordered, |el| el.border_t_1().border_color(theme.border))

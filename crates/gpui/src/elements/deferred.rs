@@ -416,4 +416,62 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(gap_clicks.get(), 1);
     }
+
+    #[gpui::test]
+    fn test_nested_lower_priority_deferred_paints_above_host_but_below_higher_top_level(
+        cx: &mut TestAppContext,
+    ) {
+        use std::cell::RefCell;
+
+        let paint_log: Rc<RefCell<Vec<&'static str>>> = Rc::new(RefCell::new(Vec::new()));
+
+        struct NestedOrderView {
+            paint_log: Rc<RefCell<Vec<&'static str>>>,
+        }
+
+        impl Render for NestedOrderView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let log_dialog = self.paint_log.clone();
+                let log_select = self.paint_log.clone();
+                let log_popconfirm = self.paint_log.clone();
+                let log_toast = self.paint_log.clone();
+
+                let marker = |log: Rc<RefCell<Vec<&'static str>>>, tag: &'static str| {
+                    crate::canvas(
+                        |_, _, _| {},
+                        move |_, _, _, _| {
+                            log.borrow_mut().push(tag);
+                        },
+                    )
+                    .size(px(10.))
+                };
+
+                // Simulates Dialog (50) hosting Select (20) + Popconfirm (35),
+                // alongside a top-level ToastHost (60).
+                div()
+                    .size_full()
+                    .child(
+                        deferred(
+                            div()
+                                .child(marker(log_dialog, "dialog"))
+                                .child(deferred(marker(log_popconfirm, "popconfirm")).priority(35))
+                                .child(deferred(marker(log_select, "select")).priority(20)),
+                        )
+                        .priority(50),
+                    )
+                    .child(deferred(marker(log_toast, "toast")).priority(60))
+            }
+        }
+
+        let log_handle = paint_log.clone();
+        let _ = cx.add_window_view(move |_, _| NestedOrderView {
+            paint_log: log_handle,
+        });
+        cx.run_until_parked();
+
+        assert_eq!(
+            *paint_log.borrow(),
+            vec!["dialog", "select", "popconfirm", "toast"]
+        );
+    }
 }

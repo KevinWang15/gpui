@@ -1082,7 +1082,13 @@ impl std::ops::Deref for ElementIdStack {
 
 pub(crate) struct DeferredDraw {
     current_view: EntityId,
+    /// Effective draw priority (`>= parent.priority` when nested inside another deferred draw)
+    /// so nested overlays (e.g. a `Select` menu inside a `Dialog`) always paint above their host.
     priority: usize,
+    /// Nesting depth of deferred draws (`0` for top-level deferred draws, `parent + 1` when nested).
+    nested_depth: usize,
+    /// Caller-requested priority preserved to order siblings at the same effective priority/depth.
+    raw_priority: usize,
     parent_node: DispatchNodeId,
     element_id_stack: ElementIdStack,
     text_style_stack: Vec<TextStyleRefinement>,
@@ -1095,6 +1101,13 @@ pub(crate) struct DeferredDraw {
     /// The entities the deferred element accessed while it was last drawn, in
     /// any phase, restored when its prepaint is reused.
     accessed_entities: FxHashSet<EntityId>,
+}
+
+impl DeferredDraw {
+    #[inline]
+    fn sort_key(&self) -> (usize, usize, usize) {
+        (self.priority, self.nested_depth, self.raw_priority)
+    }
 }
 
 /// A scrollable child gets first refusal. An edge gesture can also restrict
@@ -1365,6 +1378,8 @@ pub struct Window {
     pub(crate) next_frame: Frame,
     next_hitbox_id: HitboxId,
     current_deferred_layer: u32,
+    current_deferred_priority: Option<usize>,
+    current_deferred_depth: usize,
     next_deferred_layer: u32,
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
@@ -2569,6 +2584,8 @@ impl Window {
             next_frame_callbacks,
             next_hitbox_id: HitboxId(0),
             current_deferred_layer: 0,
+            current_deferred_priority: None,
+            current_deferred_depth: 0,
             next_deferred_layer: 0,
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
@@ -5033,6 +5050,8 @@ impl Window {
             .unwrap()
             .stretch_auto_size_to_fill(root_layout_id, root_size, scale_factor);
         self.current_deferred_layer = 0;
+        self.current_deferred_priority = None;
+        self.current_deferred_depth = 0;
         self.next_deferred_layer = 0;
         root_element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
 
@@ -5226,14 +5245,23 @@ impl Window {
             assert!(depth < 10, "Exceeded maximum (10) deferred depth");
             depth += 1;
 
-            // Sort this round by priority.
+            // Sort this round by effective priority, nesting depth, and raw priority.
             let mut traversal_order = (round_start..round_end).collect::<SmallVec<[usize; 8]>>();
-            traversal_order.sort_by_key(|ix| self.next_frame.deferred_draws[*ix].priority);
+            traversal_order.sort_by_key(|ix| self.next_frame.deferred_draws[*ix].sort_key());
 
             for deferred_draw_ix in traversal_order {
                 self.next_deferred_layer = self.next_deferred_layer.wrapping_add(1).max(1);
                 self.current_deferred_layer = self.next_deferred_layer;
-                let (element, parent_node, current_view, rem_size, absolute_offset, prepaint_range) = {
+                let (
+                    element,
+                    parent_node,
+                    current_view,
+                    rem_size,
+                    absolute_offset,
+                    prepaint_range,
+                    draw_priority,
+                    draw_depth,
+                ) = {
                     let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
                     self.element_id_stack
                         .clone_from(&deferred_draw.element_id_stack);
@@ -5246,8 +5274,12 @@ impl Window {
                         deferred_draw.rem_size,
                         deferred_draw.absolute_offset,
                         deferred_draw.prepaint_range.clone(),
+                        deferred_draw.priority,
+                        deferred_draw.nested_depth,
                     )
                 };
+                self.current_deferred_priority = Some(draw_priority);
+                self.current_deferred_depth = draw_depth + 1;
                 self.next_frame.dispatch_tree.set_active_node(parent_node);
 
                 let prepaint_start = self.prepaint_index();
@@ -5283,6 +5315,8 @@ impl Window {
             round_start = round_end;
         }
         self.current_deferred_layer = 0;
+        self.current_deferred_priority = None;
+        self.current_deferred_depth = 0;
     }
 
     fn paint_deferred_draws(&mut self, cx: &mut App) {
@@ -5330,7 +5364,7 @@ impl Window {
     fn deferred_draw_traversal_order(&mut self) -> SmallVec<[usize; 8]> {
         let deferred_count = self.next_frame.deferred_draws.len();
         let mut sorted_indices = (0..deferred_count).collect::<SmallVec<[_; 8]>>();
-        sorted_indices.sort_by_key(|ix| self.next_frame.deferred_draws[*ix].priority);
+        sorted_indices.sort_by_key(|ix| self.next_frame.deferred_draws[*ix].sort_key());
         sorted_indices
     }
 
@@ -5393,6 +5427,8 @@ impl Window {
                     content_mask: deferred_draw.content_mask,
                     rem_size: deferred_draw.rem_size,
                     priority: deferred_draw.priority,
+                    nested_depth: deferred_draw.nested_depth,
+                    raw_priority: deferred_draw.raw_priority,
                     element: None,
                     absolute_offset: deferred_draw.absolute_offset,
                     prepaint_range: deferred_draw.prepaint_range.clone(),
@@ -5868,6 +5904,10 @@ impl Window {
     ) {
         self.invalidator.debug_assert_prepaint();
         let parent_node = self.next_frame.dispatch_tree.active_node_id().unwrap();
+        let effective_priority = self
+            .current_deferred_priority
+            .map_or(priority, |parent| priority.max(parent));
+        let nested_depth = self.current_deferred_depth;
         self.next_frame.deferred_draws.push(DeferredDraw {
             current_view: self.current_view(),
             parent_node,
@@ -5875,7 +5915,9 @@ impl Window {
             text_style_stack: self.text_style_stack.clone(),
             content_mask,
             rem_size: self.rem_size(),
-            priority,
+            priority: effective_priority,
+            nested_depth,
+            raw_priority: priority,
             element: Some(element),
             absolute_offset,
             prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
