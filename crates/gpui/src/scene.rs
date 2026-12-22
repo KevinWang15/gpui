@@ -6,9 +6,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, Hsla, Interpolate,
-    Path, PathTiles, Pixels, Point, Radians, ScaledPixels, SceneTransition, Size, SpringConfig,
-    TimedTransformation, bounds_tree::BoundsTree,
+    AtlasTextureId, AtlasTile, Background, BackgroundTag, Bounds, ContentMask, Corners, Edges,
+    Hsla, Interpolate, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, SceneTransition,
+    Size, SpringConfig, TimedTransformation, bounds_tree::BoundsTree,
 };
 use smallvec::SmallVec;
 use std::{
@@ -80,6 +80,8 @@ pub struct Scene {
     pub surfaces: Vec<PaintSurface>,
     animations: Vec<SpriteAnimation>,
     quad_animations: Vec<QuadAnimation>,
+    mask_animations: Vec<ContentMaskAnimation>,
+    mask_animation_stack: Vec<usize>,
     /// Monotonic structural generation stamped only in [`Scene::finish`]. Remains unchanged
     /// across zero-relayout [`Scene::advance_animations`] frames so GPU backends can reuse
     /// persistent instance buffers and upload only animated primitive slices.
@@ -88,10 +90,16 @@ pub struct Scene {
     /// mutate primitives, allowing GPU backends to cache rendered offscreen textures across
     /// static frames (e.g. during full-window [`SceneTransition`] composites).
     generation: u64,
-    /// Contiguous range in [`Self::quads`] covering every quad mutated by [`Self::quad_animations`].
+    /// Contiguous range in [`Self::quads`] covering every quad mutated by scene animations.
     animated_quad_range: Option<Range<usize>>,
-    /// Contiguous range in [`Self::monochrome_sprites`] covering every sprite mutated by [`Self::animations`].
+    /// Contiguous range in [`Self::monochrome_sprites`] covering every sprite mutated by scene animations.
     animated_monochrome_sprite_range: Option<Range<usize>>,
+    /// Contiguous range in [`Self::subpixel_sprites`] covering every sprite mutated by scene animations.
+    animated_subpixel_sprite_range: Option<Range<usize>>,
+    /// Contiguous range in [`Self::polychrome_sprites`] covering every sprite mutated by scene animations.
+    animated_polychrome_sprite_range: Option<Range<usize>>,
+    /// Contiguous range in [`Self::underlines`] covering every underline mutated by scene animations.
+    animated_underline_range: Option<Range<usize>>,
     /// Active GPU view and component transitions evaluated for the current frame.
     pub transitions: Vec<SceneTransition>,
     /// See [`Scene::paint_id`].
@@ -118,10 +126,15 @@ impl Scene {
         self.surfaces.clear();
         self.animations.clear();
         self.quad_animations.clear();
+        self.mask_animations.clear();
+        self.mask_animation_stack.clear();
         self.base_generation = 0;
         self.generation = 0;
         self.animated_quad_range = None;
         self.animated_monochrome_sprite_range = None;
+        self.animated_subpixel_sprite_range = None;
+        self.animated_polychrome_sprite_range = None;
+        self.animated_underline_range = None;
         self.transitions.clear();
     }
 
@@ -146,9 +159,66 @@ impl Scene {
         self.animated_quad_range.clone()
     }
 
-    /// Bounding index range inside [`Self::monochrome_sprites`] mutated by sprite animations.
+    /// Bounding index range inside [`Self::monochrome_sprites`] mutated by scene animations.
     pub fn animated_monochrome_sprite_range(&self) -> Option<Range<usize>> {
         self.animated_monochrome_sprite_range.clone()
+    }
+
+    /// Bounding index range inside [`Self::subpixel_sprites`] mutated by scene animations.
+    pub fn animated_subpixel_sprite_range(&self) -> Option<Range<usize>> {
+        self.animated_subpixel_sprite_range.clone()
+    }
+
+    /// Bounding index range inside [`Self::polychrome_sprites`] mutated by scene animations.
+    pub fn animated_polychrome_sprite_range(&self) -> Option<Range<usize>> {
+        self.animated_polychrome_sprite_range.clone()
+    }
+
+    /// Bounding index range inside [`Self::underlines`] mutated by scene animations.
+    pub fn animated_underline_range(&self) -> Option<Range<usize>> {
+        self.animated_underline_range.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mask_animations(&self) -> &[ContentMaskAnimation] {
+        &self.mask_animations
+    }
+
+    /// Begins a zero-relayout animated [`ContentMask`] scope. Primitives inserted until the
+    /// matching [`Self::pop_mask_animation`] have their per-primitive `content_mask` updated
+    /// in place during [`Self::advance_animations`].
+    pub fn push_mask_animation(&mut self, animation: ContentMaskAnimation) {
+        let anim_index = self.mask_animations.len();
+        self.mask_animations.push(animation);
+        let op_index = self.paint_operations.len();
+        self.paint_operations
+            .push(PaintOperation::BeginMaskAnimation(anim_index));
+        if let Some(&layer) = self.layer_stack.last()
+            && let Some(layer) = self.layers.get_mut(layer)
+        {
+            match layer.primitives.last_mut() {
+                Some(range) if range.end == op_index => range.end += 1,
+                _ => layer.primitives.push(op_index..op_index + 1),
+            }
+        } else {
+            self.mask_animation_stack.push(anim_index);
+        }
+    }
+
+    /// Ends the current animated [`ContentMask`] scope started by [`Self::push_mask_animation`].
+    pub fn pop_mask_animation(&mut self) {
+        let op_index = self.paint_operations.len();
+        self.paint_operations.push(PaintOperation::EndMaskAnimation);
+        if let Some(&layer) = self.layer_stack.last()
+            && let Some(layer) = self.layers.get_mut(layer)
+        {
+            match layer.primitives.last_mut() {
+                Some(range) if range.end == op_index => range.end += 1,
+                _ => layer.primitives.push(op_index..op_index + 1),
+            }
+        } else {
+            self.mask_animation_stack.pop();
+        }
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -203,8 +273,14 @@ impl Scene {
             .push(PaintOperation::AnimatedQuad(quad, anim_index));
     }
 
-    fn push_animated_quad(&mut self, quad: Quad, order: DrawOrder, anim_index: usize) {
+    fn push_animated_quad(&mut self, mut quad: Quad, order: DrawOrder, anim_index: usize) {
         let quad_index = self.quads.len();
+        if let Some(&mask_idx) = self.mask_animation_stack.last()
+            && let Some(mask_anim) = self.mask_animations.get_mut(mask_idx)
+        {
+            quad.content_mask = mask_anim.initial_mask();
+            mask_anim.quad_indices.push(quad_index);
+        }
         self.quads.push(Quad { order, ..quad });
         if let Some(anim) = self.quad_animations.get_mut(anim_index) {
             anim.quad_index = quad_index;
@@ -225,11 +301,9 @@ impl Scene {
                     .unwrap_or_default()
             })
             .min();
-        let quad_interval = self
-            .quad_animations
-            .iter()
-            .any(|anim| !anim.finished)
-            .then_some(Duration::ZERO);
+        let quad_or_mask_active = self.quad_animations.iter().any(|anim| !anim.finished)
+            || self.mask_animations.iter().any(|anim| !anim.finished);
+        let quad_interval = quad_or_mask_active.then_some(Duration::ZERO);
         match (sprite_interval, quad_interval) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
@@ -238,8 +312,8 @@ impl Scene {
         }
     }
 
-    /// Moves every animated sprite and quad to its pose at `(now, elapsed)` without
-    /// rebuilding the scene or re-running layout.
+    /// Moves every animated sprite, quad, and content mask to its pose at `(now, elapsed)`
+    /// without rebuilding the scene or re-running layout.
     pub(crate) fn advance_animations(&mut self, now: Instant, elapsed: Duration) {
         let mut mutated = false;
 
@@ -266,6 +340,41 @@ impl Scene {
                     continue;
                 };
                 animation.apply(quad, now, elapsed);
+                mutated = true;
+            }
+        }
+
+        if !self.mask_animations.is_empty() {
+            for animation in &mut self.mask_animations {
+                if animation.finished {
+                    continue;
+                }
+                let mask = animation.evaluate(now, elapsed);
+                for &idx in &animation.quad_indices {
+                    if let Some(quad) = self.quads.get_mut(idx) {
+                        quad.content_mask = mask;
+                    }
+                }
+                for &idx in &animation.mono_sprite_indices {
+                    if let Some(sprite) = self.monochrome_sprites.get_mut(idx) {
+                        sprite.content_mask = mask;
+                    }
+                }
+                for &idx in &animation.subpixel_sprite_indices {
+                    if let Some(sprite) = self.subpixel_sprites.get_mut(idx) {
+                        sprite.content_mask = mask;
+                    }
+                }
+                for &idx in &animation.polychrome_sprite_indices {
+                    if let Some(sprite) = self.polychrome_sprites.get_mut(idx) {
+                        sprite.content_mask = mask;
+                    }
+                }
+                for &idx in &animation.underline_indices {
+                    if let Some(underline) = self.underlines.get_mut(idx) {
+                        underline.content_mask = mask;
+                    }
+                }
                 mutated = true;
             }
         }
@@ -318,6 +427,13 @@ impl Scene {
                     let anim_index = *anim_index;
                     self.push_animated_quad(quad, order, anim_index);
                 }
+                PaintOperation::BeginMaskAnimation(anim_index) => {
+                    let anim_index = *anim_index;
+                    self.mask_animation_stack.push(anim_index);
+                }
+                PaintOperation::EndMaskAnimation => {
+                    self.mask_animation_stack.pop();
+                }
                 PaintOperation::StartLayer | PaintOperation::EndLayer => {}
             }
         }
@@ -368,28 +484,69 @@ impl Scene {
     }
 
     fn push_primitive(&mut self, primitive: Primitive, order: DrawOrder) {
+        let active_mask_idx = self.mask_animation_stack.last().copied();
         match primitive {
             Primitive::BackdropBlur(blur) => {
                 self.backdrop_blurs.push(BackdropBlur { order, ..blur })
             }
             Primitive::Shadow(shadow) => self.shadows.push(Shadow { order, ..shadow }),
-            Primitive::Quad(quad) => self.quads.push(Quad { order, ..quad }),
+            Primitive::Quad(mut quad) => {
+                let idx = self.quads.len();
+                if let Some(mask_idx) = active_mask_idx
+                    && let Some(mask_anim) = self.mask_animations.get_mut(mask_idx)
+                {
+                    quad.content_mask = mask_anim.initial_mask();
+                    mask_anim.quad_indices.push(idx);
+                }
+                self.quads.push(Quad { order, ..quad });
+            }
             Primitive::Path(mut path) => {
                 path.order = order;
                 self.paths.push(path);
             }
-            Primitive::Underline(underline) => {
-                self.underlines.push(Underline { order, ..underline })
+            Primitive::Underline(mut underline) => {
+                let idx = self.underlines.len();
+                if let Some(mask_idx) = active_mask_idx
+                    && let Some(mask_anim) = self.mask_animations.get_mut(mask_idx)
+                {
+                    underline.content_mask = mask_anim.initial_mask();
+                    mask_anim.underline_indices.push(idx);
+                }
+                self.underlines.push(Underline { order, ..underline });
             }
-            Primitive::MonochromeSprite(sprite) => self
-                .monochrome_sprites
-                .push(MonochromeSprite { order, ..sprite }),
-            Primitive::SubpixelSprite(sprite) => self
-                .subpixel_sprites
-                .push(SubpixelSprite { order, ..sprite }),
-            Primitive::PolychromeSprite(sprite) => self
-                .polychrome_sprites
-                .push(PolychromeSprite { order, ..sprite }),
+            Primitive::MonochromeSprite(mut sprite) => {
+                let idx = self.monochrome_sprites.len();
+                if let Some(mask_idx) = active_mask_idx
+                    && let Some(mask_anim) = self.mask_animations.get_mut(mask_idx)
+                {
+                    sprite.content_mask = mask_anim.initial_mask();
+                    mask_anim.mono_sprite_indices.push(idx);
+                }
+                self.monochrome_sprites
+                    .push(MonochromeSprite { order, ..sprite });
+            }
+            Primitive::SubpixelSprite(mut sprite) => {
+                let idx = self.subpixel_sprites.len();
+                if let Some(mask_idx) = active_mask_idx
+                    && let Some(mask_anim) = self.mask_animations.get_mut(mask_idx)
+                {
+                    sprite.content_mask = mask_anim.initial_mask();
+                    mask_anim.subpixel_sprite_indices.push(idx);
+                }
+                self.subpixel_sprites
+                    .push(SubpixelSprite { order, ..sprite });
+            }
+            Primitive::PolychromeSprite(mut sprite) => {
+                let idx = self.polychrome_sprites.len();
+                if let Some(mask_idx) = active_mask_idx
+                    && let Some(mask_anim) = self.mask_animations.get_mut(mask_idx)
+                {
+                    sprite.content_mask = mask_anim.initial_mask();
+                    mask_anim.polychrome_sprite_indices.push(idx);
+                }
+                self.polychrome_sprites
+                    .push(PolychromeSprite { order, ..sprite });
+            }
             Primitive::Surface(mut surface) => {
                 surface.order = order;
                 self.surfaces.push(surface);
@@ -420,69 +577,195 @@ impl Scene {
                 }
                 PaintOperation::StartLayer => self.push_layer(),
                 PaintOperation::EndLayer => self.pop_layer(),
+                PaintOperation::BeginMaskAnimation(anim_index) => {
+                    if let Some(animation) = prev_scene.mask_animations.get(*anim_index) {
+                        self.push_mask_animation(animation.clone_spec());
+                    }
+                }
+                PaintOperation::EndMaskAnimation => self.pop_mask_animation(),
             }
         }
     }
 
     pub fn finish(&mut self) {
         debug_assert!(self.layer_stack.is_empty(), "unbalanced scene layers");
+        debug_assert!(
+            self.mask_animation_stack.is_empty(),
+            "unbalanced mask animations"
+        );
         let keys = &mut Vec::new();
+        let has_mask_anims = !self.mask_animations.is_empty();
+
         sort_in_place(&mut self.backdrop_blurs, keys, |blur| (blur.order, 0));
         sort_in_place(&mut self.shadows, keys, |shadow| (shadow.order, 0));
-        if self.quad_animations.is_empty() {
+        if self.quad_animations.is_empty() && !has_mask_anims {
             sort_in_place(&mut self.quads, keys, |quad| (quad.order, 0));
         } else {
-            sort_in_place_tracking_indices(
+            sort_in_place_with_remap(
                 &mut self.quads,
                 keys,
                 |quad| (quad.order, 0),
-                &mut self.quad_animations,
+                |old_to_new| {
+                    for anim in &mut self.quad_animations {
+                        if anim.quad_index < old_to_new.len() {
+                            anim.quad_index = old_to_new[anim.quad_index];
+                        }
+                    }
+                    for anim in &mut self.mask_animations {
+                        for idx in &mut anim.quad_indices {
+                            if *idx < old_to_new.len() {
+                                *idx = old_to_new[*idx];
+                            }
+                        }
+                    }
+                },
             );
         }
         self.paths.sort_by_key(|path| path.order);
-        sort_in_place(&mut self.underlines, keys, |underline| (underline.order, 0));
-        sort_in_place(&mut self.monochrome_sprites, keys, |sprite| {
-            (sprite.order, sprite.tile.texture_id.index)
-        });
-        sort_in_place(&mut self.subpixel_sprites, keys, |sprite| {
-            (sprite.order, sprite.tile.texture_id.index)
-        });
-        sort_in_place(&mut self.polychrome_sprites, keys, |sprite| {
-            (sprite.order, sprite.tile.texture_id.index)
-        });
+        if !has_mask_anims {
+            sort_in_place(&mut self.underlines, keys, |underline| (underline.order, 0));
+            sort_in_place(&mut self.monochrome_sprites, keys, |sprite| {
+                (sprite.order, sprite.tile.texture_id.index)
+            });
+            sort_in_place(&mut self.subpixel_sprites, keys, |sprite| {
+                (sprite.order, sprite.tile.texture_id.index)
+            });
+            sort_in_place(&mut self.polychrome_sprites, keys, |sprite| {
+                (sprite.order, sprite.tile.texture_id.index)
+            });
+        } else {
+            sort_in_place_with_remap(
+                &mut self.underlines,
+                keys,
+                |underline| (underline.order, 0),
+                |old_to_new| {
+                    for anim in &mut self.mask_animations {
+                        for idx in &mut anim.underline_indices {
+                            if *idx < old_to_new.len() {
+                                *idx = old_to_new[*idx];
+                            }
+                        }
+                    }
+                },
+            );
+            sort_in_place_with_remap(
+                &mut self.monochrome_sprites,
+                keys,
+                |sprite| (sprite.order, sprite.tile.texture_id.index),
+                |old_to_new| {
+                    for anim in &mut self.mask_animations {
+                        for idx in &mut anim.mono_sprite_indices {
+                            if *idx < old_to_new.len() {
+                                *idx = old_to_new[*idx];
+                            }
+                        }
+                    }
+                },
+            );
+            sort_in_place_with_remap(
+                &mut self.subpixel_sprites,
+                keys,
+                |sprite| (sprite.order, sprite.tile.texture_id.index),
+                |old_to_new| {
+                    for anim in &mut self.mask_animations {
+                        for idx in &mut anim.subpixel_sprite_indices {
+                            if *idx < old_to_new.len() {
+                                *idx = old_to_new[*idx];
+                            }
+                        }
+                    }
+                },
+            );
+            sort_in_place_with_remap(
+                &mut self.polychrome_sprites,
+                keys,
+                |sprite| (sprite.order, sprite.tile.texture_id.index),
+                |old_to_new| {
+                    for anim in &mut self.mask_animations {
+                        for idx in &mut anim.polychrome_sprite_indices {
+                            if *idx < old_to_new.len() {
+                                *idx = old_to_new[*idx];
+                            }
+                        }
+                    }
+                },
+            );
+        }
         self.surfaces.sort_by_key(|surface| surface.order);
 
         // Sorting moved the sprites, so animations learn where theirs ended up.
-        self.animated_monochrome_sprite_range = None;
+        let mut mono_min = usize::MAX;
+        let mut mono_max = 0usize;
         if !self.animations.is_empty() {
-            let mut min_idx = usize::MAX;
-            let mut max_idx = 0usize;
             for (index, sprite) in self.monochrome_sprites.iter().enumerate() {
                 if let Some(animation) = self.animations.get_mut(sprite.animation.0 as usize) {
                     animation.sprite_index = index;
-                    min_idx = min_idx.min(index);
-                    max_idx = max_idx.max(index);
+                    mono_min = mono_min.min(index);
+                    mono_max = mono_max.max(index);
                 }
             }
-            if min_idx <= max_idx && min_idx != usize::MAX {
-                self.animated_monochrome_sprite_range = Some(min_idx..max_idx + 1);
+        }
+        for anim in &self.mask_animations {
+            for &idx in &anim.mono_sprite_indices {
+                if idx < self.monochrome_sprites.len() {
+                    mono_min = mono_min.min(idx);
+                    mono_max = mono_max.max(idx);
+                }
             }
         }
+        self.animated_monochrome_sprite_range =
+            (mono_min <= mono_max && mono_min != usize::MAX).then_some(mono_min..mono_max + 1);
 
-        self.animated_quad_range = None;
-        if !self.quad_animations.is_empty() {
-            let mut min_idx = usize::MAX;
-            let mut max_idx = 0usize;
-            for anim in &self.quad_animations {
-                if anim.quad_index < self.quads.len() {
-                    min_idx = min_idx.min(anim.quad_index);
-                    max_idx = max_idx.max(anim.quad_index);
-                }
-            }
-            if min_idx <= max_idx && min_idx != usize::MAX {
-                self.animated_quad_range = Some(min_idx..max_idx + 1);
+        let mut quad_min = usize::MAX;
+        let mut quad_max = 0usize;
+        for anim in &self.quad_animations {
+            if anim.quad_index < self.quads.len() {
+                quad_min = quad_min.min(anim.quad_index);
+                quad_max = quad_max.max(anim.quad_index);
             }
         }
+        for anim in &self.mask_animations {
+            for &idx in &anim.quad_indices {
+                if idx < self.quads.len() {
+                    quad_min = quad_min.min(idx);
+                    quad_max = quad_max.max(idx);
+                }
+            }
+        }
+        self.animated_quad_range =
+            (quad_min <= quad_max && quad_min != usize::MAX).then_some(quad_min..quad_max + 1);
+
+        let span_of = |iter: &[ContentMaskAnimation],
+                       len: usize,
+                       pick: fn(&ContentMaskAnimation) -> &[usize]|
+         -> Option<Range<usize>> {
+            let mut min_i = usize::MAX;
+            let mut max_i = 0usize;
+            for anim in iter {
+                for &idx in pick(anim) {
+                    if idx < len {
+                        min_i = min_i.min(idx);
+                        max_i = max_i.max(idx);
+                    }
+                }
+            }
+            (min_i <= max_i && min_i != usize::MAX).then_some(min_i..max_i + 1)
+        };
+        self.animated_subpixel_sprite_range = span_of(
+            &self.mask_animations,
+            self.subpixel_sprites.len(),
+            |a| &a.subpixel_sprite_indices,
+        );
+        self.animated_polychrome_sprite_range = span_of(
+            &self.mask_animations,
+            self.polychrome_sprites.len(),
+            |a| &a.polychrome_sprite_indices,
+        );
+        self.animated_underline_range = span_of(
+            &self.mask_animations,
+            self.underlines.len(),
+            |a| &a.underline_indices,
+        );
 
         let generation = next_scene_generation();
         self.base_generation = generation;
@@ -560,12 +843,13 @@ fn sort_in_place<T: Copy>(
     }
 }
 
-/// Like [`sort_in_place`], additionally remapping [`QuadAnimation::quad_index`] across the sort.
-fn sort_in_place_tracking_indices(
-    primitives: &mut [Quad],
+/// Like [`sort_in_place`], additionally invoking `remap` with `old_idx -> new_idx` whenever
+/// the slice actually reorders elements.
+fn sort_in_place_with_remap<T: Copy>(
+    primitives: &mut [T],
     keys: &mut Vec<(u64, u32)>,
-    key: impl Fn(&Quad) -> (u32, u32),
-    animations: &mut [QuadAnimation],
+    key: impl Fn(&T) -> (u32, u32),
+    remap: impl FnOnce(&[usize]),
 ) {
     if primitives.is_sorted_by_key(&key) {
         return;
@@ -581,11 +865,7 @@ fn sort_in_place_tracking_indices(
     for (new_idx, &(_, old_idx)) in keys.iter().enumerate() {
         old_to_new[old_idx as usize] = new_idx;
     }
-    for anim in animations {
-        if anim.quad_index < old_to_new.len() {
-            anim.quad_index = old_to_new[anim.quad_index];
-        }
-    }
+    remap(&old_to_new);
 
     for start in 0..primitives.len() {
         if keys[start].1 as usize == start {
@@ -665,6 +945,8 @@ pub(crate) enum PaintOperation {
     AnimatedQuad(Quad, usize),
     StartLayer,
     EndLayer,
+    BeginMaskAnimation(usize),
+    EndMaskAnimation,
 }
 
 #[derive(Clone)]
@@ -1385,13 +1667,17 @@ impl QuadAnimation {
                     ),
                 };
                 let color_t = pos.clamp(0.0, 1.0);
-                quad.background =
-                    Hsla::interpolate(self.from_background, self.to_background, color_t).into();
+                if matches!(quad.background.tag, BackgroundTag::Solid) {
+                    quad.background =
+                        Hsla::interpolate(self.from_background, self.to_background, color_t).into();
+                }
                 quad.border_color =
                     Hsla::interpolate(self.from_border_color, self.to_border_color, color_t);
                 if settled {
                     quad.bounds = self.to_bounds;
-                    quad.background = self.to_background.into();
+                    if matches!(quad.background.tag, BackgroundTag::Solid) {
+                        quad.background = self.to_background.into();
+                    }
                     quad.border_color = self.to_border_color;
                     self.finished = true;
                 }
@@ -1447,6 +1733,188 @@ impl QuadAnimation {
                 quad.border_color = self.to_border_color.opacity(alpha);
             }
         }
+    }
+}
+
+/// Zero-relayout scene-level animation applied to the [`ContentMask`] of primitives painted
+/// inside [`Window::with_animated_content_mask`](crate::Window::with_animated_content_mask).
+///
+/// Updates each bound primitive's `content_mask` in place during [`Scene::advance_animations`]
+/// without triggering view re-renders or Taffy layout, allowing clipped fills, overlays, and
+/// dual-color split text to stay locked to moving geometry across all GPU backends.
+#[derive(Clone, Debug)]
+pub struct ContentMaskAnimation {
+    /// Timing and curve specification shared with [`QuadAnimation`].
+    pub mode: QuadAnimationMode,
+    /// Starting content mask in scaled device pixels.
+    pub from_mask: ContentMask<ScaledPixels>,
+    /// Target content mask in scaled device pixels.
+    pub to_mask: ContentMask<ScaledPixels>,
+    /// Static outer ancestor mask intersected with the interpolated mask every frame.
+    pub outer_mask: ContentMask<ScaledPixels>,
+    pub(crate) quad_indices: SmallVec<[usize; 4]>,
+    pub(crate) mono_sprite_indices: SmallVec<[usize; 8]>,
+    pub(crate) subpixel_sprite_indices: SmallVec<[usize; 8]>,
+    pub(crate) polychrome_sprite_indices: SmallVec<[usize; 2]>,
+    pub(crate) underline_indices: SmallVec<[usize; 2]>,
+    pub(crate) finished: bool,
+}
+
+impl ContentMaskAnimation {
+    /// Creates a new [`ContentMaskAnimation`] interpolating from `from_mask` to `to_mask`
+    /// while remaining intersected with `outer_mask`.
+    pub fn new(
+        mode: QuadAnimationMode,
+        from_mask: ContentMask<ScaledPixels>,
+        to_mask: ContentMask<ScaledPixels>,
+        outer_mask: ContentMask<ScaledPixels>,
+    ) -> Self {
+        Self {
+            mode,
+            from_mask,
+            to_mask,
+            outer_mask,
+            quad_indices: SmallVec::new(),
+            mono_sprite_indices: SmallVec::new(),
+            subpixel_sprite_indices: SmallVec::new(),
+            polychrome_sprite_indices: SmallVec::new(),
+            underline_indices: SmallVec::new(),
+            finished: false,
+        }
+    }
+
+    pub(crate) fn clone_spec(&self) -> Self {
+        Self {
+            mode: self.mode,
+            from_mask: self.from_mask,
+            to_mask: self.to_mask,
+            outer_mask: self.outer_mask,
+            quad_indices: SmallVec::new(),
+            mono_sprite_indices: SmallVec::new(),
+            subpixel_sprite_indices: SmallVec::new(),
+            polychrome_sprite_indices: SmallVec::new(),
+            underline_indices: SmallVec::new(),
+            finished: false,
+        }
+    }
+
+    fn evaluate_at(&self, pos: f32) -> ContentMask<ScaledPixels> {
+        let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+        let bounds = Bounds {
+            origin: Point::new(
+                ScaledPixels(lerp(
+                    self.from_mask.bounds.origin.x.0,
+                    self.to_mask.bounds.origin.x.0,
+                    pos,
+                )),
+                ScaledPixels(lerp(
+                    self.from_mask.bounds.origin.y.0,
+                    self.to_mask.bounds.origin.y.0,
+                    pos,
+                )),
+            ),
+            size: Size::new(
+                ScaledPixels(
+                    lerp(
+                        self.from_mask.bounds.size.width.0,
+                        self.to_mask.bounds.size.width.0,
+                        pos,
+                    )
+                    .max(0.0),
+                ),
+                ScaledPixels(
+                    lerp(
+                        self.from_mask.bounds.size.height.0,
+                        self.to_mask.bounds.size.height.0,
+                        pos,
+                    )
+                    .max(0.0),
+                ),
+            ),
+        };
+        let corner_radii = Corners {
+            top_left: ScaledPixels(
+                lerp(
+                    self.from_mask.corner_radii.top_left.0,
+                    self.to_mask.corner_radii.top_left.0,
+                    pos,
+                )
+                .max(0.0),
+            ),
+            top_right: ScaledPixels(
+                lerp(
+                    self.from_mask.corner_radii.top_right.0,
+                    self.to_mask.corner_radii.top_right.0,
+                    pos,
+                )
+                .max(0.0),
+            ),
+            bottom_right: ScaledPixels(
+                lerp(
+                    self.from_mask.corner_radii.bottom_right.0,
+                    self.to_mask.corner_radii.bottom_right.0,
+                    pos,
+                )
+                .max(0.0),
+            ),
+            bottom_left: ScaledPixels(
+                lerp(
+                    self.from_mask.corner_radii.bottom_left.0,
+                    self.to_mask.corner_radii.bottom_left.0,
+                    pos,
+                )
+                .max(0.0),
+            ),
+        };
+        let intersected = ContentMask {
+            bounds,
+            corner_radii,
+        }
+        .intersect(&self.outer_mask);
+        if intersected.bounds.size.width.0 <= 0.0 || intersected.bounds.size.height.0 <= 0.0 {
+            // Place an empty mask strictly outside the viewport so both hardware SV_ClipDistance
+            // and vertex-clipped masks guarantee 100% fragment discard on every GPU backend.
+            ContentMask::new(Bounds {
+                origin: Point::new(ScaledPixels(-1024.0), ScaledPixels(-1024.0)),
+                size: Size::new(ScaledPixels(0.0), ScaledPixels(0.0)),
+            })
+        } else {
+            intersected
+        }
+    }
+
+    pub(crate) fn initial_mask(&self) -> ContentMask<ScaledPixels> {
+        self.evaluate_at(0.0)
+    }
+
+    fn evaluate(&mut self, now: Instant, elapsed: Duration) -> ContentMask<ScaledPixels> {
+        let pos = match self.mode {
+            QuadAnimationMode::Oneshot {
+                started_at,
+                duration,
+                curve,
+            } => {
+                let elapsed_secs = now.saturating_duration_since(started_at).as_secs_f32();
+                let (pos, settled) = curve.evaluate(elapsed_secs, duration.as_secs_f32());
+                if settled {
+                    self.finished = true;
+                    1.0
+                } else {
+                    pos
+                }
+            }
+            QuadAnimationMode::SyncedWave {
+                period,
+                phase_offset,
+                ..
+            } => {
+                let period_secs = period.as_secs_f32().max(0.05);
+                let phase = (elapsed.as_secs_f32() / period_secs - phase_offset).rem_euclid(1.0);
+                0.5 - 0.5 * (std::f32::consts::TAU * phase).cos()
+            }
+            QuadAnimationMode::SyncedPulse { .. } => 1.0,
+        };
+        self.evaluate_at(pos)
     }
 }
 
@@ -1947,16 +2415,42 @@ impl Scene {
         scale_factor: f32,
     ) -> Option<PaintSnapshot> {
         let ops = self.paint_operations.get(range)?;
+        let mut mask_stack: SmallVec<[ContentMask<ScaledPixels>; 2]> = SmallVec::new();
         let primitives = ops
             .iter()
             .filter_map(|op| match op {
+                PaintOperation::BeginMaskAnimation(idx) => {
+                    if let Some(anim) = self.mask_animations.get(*idx) {
+                        mask_stack.push(anim.evaluate_at(1.0));
+                    }
+                    None
+                }
+                PaintOperation::EndMaskAnimation => {
+                    mask_stack.pop();
+                    None
+                }
                 PaintOperation::Primitive(Primitive::BackdropBlur(_))
                 | PaintOperation::Primitive(Primitive::Surface(_)) => None,
                 PaintOperation::Primitive(primitive) => {
-                    Some(SnapshotOperation::Primitive(primitive.clone()))
+                    let mut p = primitive.clone();
+                    if let Some(&mask) = mask_stack.last() {
+                        match &mut p {
+                            Primitive::Quad(q) => q.content_mask = mask,
+                            Primitive::Underline(u) => u.content_mask = mask,
+                            Primitive::MonochromeSprite(s) => s.content_mask = mask,
+                            Primitive::SubpixelSprite(s) => s.content_mask = mask,
+                            Primitive::PolychromeSprite(s) => s.content_mask = mask,
+                            _ => {}
+                        }
+                    }
+                    Some(SnapshotOperation::Primitive(p))
                 }
                 PaintOperation::AnimatedQuad(quad, _) => {
-                    Some(SnapshotOperation::Primitive(Primitive::Quad(*quad)))
+                    let mut q = *quad;
+                    if let Some(&mask) = mask_stack.last() {
+                        q.content_mask = mask;
+                    }
+                    Some(SnapshotOperation::Primitive(Primitive::Quad(q)))
                 }
                 PaintOperation::StartLayer => Some(SnapshotOperation::StartLayer),
                 PaintOperation::EndLayer => Some(SnapshotOperation::EndLayer),

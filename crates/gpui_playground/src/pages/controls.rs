@@ -233,6 +233,30 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
                                                 ),
                                         )
                                         .child(
+                                            h_stack()
+                                                .spacing(px(6.))
+                                                .flex_wrap()
+                                                .children(
+                                                    [0.0_f32, 10.0, 50.0, 90.0, 100.0]
+                                                        .into_iter()
+                                                        .enumerate()
+                                                        .map(|(idx, val)| {
+                                                            let active = (app.synced_progress - val).abs() < 0.5;
+                                                            let btn = button(("pg-pb-jump", idx))
+                                                                .size(ComponentSize::Xs)
+                                                                .label(format!("{val:.0}%"))
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.synced_progress = val;
+                                                                    this.demo_slider.update(cx, |s, cx| {
+                                                                        s.set_value(val, cx);
+                                                                    });
+                                                                    cx.notify();
+                                                                }));
+                                                            if active { btn.secondary() } else { btn.ghost() }
+                                                        }),
+                                                ),
+                                        )
+                                        .child(
                                             h_stack().spacing(px(6.)).flex_wrap().children(
                                                 [
                                                     (ProgressTone::Primary, "Primary"),

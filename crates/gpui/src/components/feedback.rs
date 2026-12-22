@@ -12,9 +12,9 @@ use smallvec::SmallVec;
 use crate::{
     AnyElement, App, Background, BorderStyle, Bounds, ContentMask, Corners, Edges, ElementId,
     FontWeight, Hsla, IntoElement, PathBuilder, Pixels, Point, QuadAnimationCurve,
-    QuadAnimationMode, RenderOnce, SharedString, Size, StyleRefinement, Styled, Window, canvas,
-    div, linear_color_stop, linear_gradient, point, prelude::*, px, quad, relative,
-    transparent_black,
+    QuadAnimationMode, RenderOnce, SharedString, Size, StyleRefinement, Styled, TextAlign,
+    TextRun, Window, canvas, div, linear_color_stop, linear_gradient, point, prelude::*, px, quad,
+    relative, transparent_black,
 };
 use crate::icons::{Icon, IconSize, LucideIcon};
 
@@ -459,10 +459,21 @@ impl RenderOnce for ProgressBar {
 
         let max_dur = Duration::from_millis(PROGRESS_ANIM_MAX_MS);
         let curve = QuadAnimationCurve::from(SPRING_SMOOTH);
+        let show_inside_label = self.label_inside
+            && !self.indeterminate
+            && matches!(self.size, ComponentSize::Lg | ComponentSize::Xl);
+        let inside_font_size = if self.size == ComponentSize::Xl {
+            px(11.5)
+        } else {
+            px(10.5)
+        };
+        let unfilled_text_color = theme.foreground;
+        let filled_text_color = theme.primary_foreground;
+        let inside_pct: SharedString = pct_str.clone().into();
 
         let track_canvas = canvas(
             |_, _, _| {},
-            move |track_bounds, _, window, _| {
+            move |track_bounds, _, window, cx| {
                 let full_w = track_bounds.size.width;
                 let h = track_bounds.size.height;
                 if full_w <= px(0.) || h <= px(0.) {
@@ -470,12 +481,73 @@ impl RenderOnce for ProgressBar {
                 }
                 let radius = h * 0.5;
 
+                // Device-pixel-snapped step notches so every divider has the exact same
+                // physical pixel width at every DPI scale (1.0x, 1.25x, 1.5x, 2.0x, etc.).
+                let paint_notches = |window: &mut Window| {
+                    if let Some(n) = steps {
+                        let dpr = window.scale_factor();
+                        let notch_dp = (1.5 * dpr).round().max(1.0);
+                        let notch_w = px(notch_dp / dpr);
+                        let step_w = full_w.0 / n as f32;
+                        for i in 1..n {
+                            let center_dp = (track_bounds.origin.x.0 + step_w * i as f32) * dpr;
+                            let left_dp = (center_dp - notch_dp * 0.5).round();
+                            let x = px(left_dp / dpr);
+                            window.paint_quad(quad(
+                                Bounds {
+                                    origin: point(x, track_bounds.origin.y),
+                                    size: Size::new(notch_w, h),
+                                },
+                                Corners::default(),
+                                notch_color,
+                                Edges::default(),
+                                transparent_black(),
+                                BorderStyle::Solid,
+                            ));
+                        }
+                    }
+                };
+
+                let paint_inside_text = |color: Hsla, window: &mut Window, cx: &mut App| {
+                    if !show_inside_label || inside_pct.is_empty() {
+                        return;
+                    }
+                    let mut font = window.text_style().font();
+                    font.weight = FontWeight::SEMIBOLD;
+                    font.features = tabular_numerals();
+                    let run = TextRun {
+                        len: inside_pct.len(),
+                        font,
+                        color,
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let line = window.text_system().shape_line(
+                        inside_pct.clone(),
+                        inside_font_size,
+                        &[run],
+                        None,
+                    );
+                    let _ = line.paint(
+                        track_bounds.origin,
+                        h,
+                        TextAlign::Center,
+                        Some(full_w),
+                        window,
+                        cx,
+                    );
+                };
+
                 // 1. Indeterminate gliding pill (zero CPU relayout).
                 if indeterminate {
                     let pill_w = px((full_w.0 * 0.34).clamp(28.0, 180.0).min(full_w.0));
                     if reduce_motion {
                         let static_bounds = Bounds {
-                            origin: point(track_bounds.origin.x + (full_w - pill_w) * 0.5, track_bounds.origin.y),
+                            origin: point(
+                                track_bounds.origin.x + (full_w - pill_w) * 0.5,
+                                track_bounds.origin.y,
+                            ),
                             size: Size::new(pill_w, h),
                         };
                         window.paint_quad(quad(
@@ -519,10 +591,16 @@ impl RenderOnce for ProgressBar {
                             transparent_black(),
                         );
                     }
+                    paint_notches(window);
                     return;
                 }
 
-                // 2. Multi-segment stacked bar OR single determinate fill.
+                // Pass 1: Track-side uniform step notches behind unfilled text.
+                paint_notches(window);
+                // Pass 2: Base inside label (`theme.foreground`) visible across the unfilled track.
+                paint_inside_text(unfilled_text_color, window, cx);
+
+                // Pass 3: Multi-segment stacked bar OR single determinate fill (with gradient + sheen).
                 let min_sliver = h.min(full_w);
                 let fill_w_for = |r: f32| -> Pixels {
                     if r <= 0.0 {
@@ -531,6 +609,10 @@ impl RenderOnce for ProgressBar {
                         px((full_w.0 * r.clamp(0.0, 1.0)).max(min_sliver.0).min(full_w.0))
                     }
                 };
+                let sheen_h = (h * 0.45).max(px(1.));
+
+                let mut active_oneshot: Option<(Bounds<Pixels>, Bounds<Pixels>, QuadAnimationMode)> =
+                    None;
 
                 let active_fill_w = if !resolved_segments.is_empty() {
                     let gap = if resolved_segments.len() > 1 { px(1.5) } else { px(0.) };
@@ -571,7 +653,7 @@ impl RenderOnce for ProgressBar {
                         // Top specular sheen
                         let sheen_bounds = Bounds {
                             origin: seg_bounds.origin,
-                            size: Size::new(seg_w, (h * 0.45).max(px(1.))),
+                            size: Size::new(seg_w, sheen_h),
                         };
                         window.paint_quad(quad(
                             sheen_bounds,
@@ -595,29 +677,61 @@ impl RenderOnce for ProgressBar {
                         size: Size::new(to_w, h),
                     };
                     if let Some((from_ratio, Some(started_at))) = anim_transition {
+                        let from_w = fill_w_for(from_ratio);
                         let from_bounds = Bounds {
                             origin: track_bounds.origin,
-                            size: Size::new(fill_w_for(from_ratio), h),
+                            size: Size::new(from_w, h),
                         };
-                        let anim_quad = quad(
+                        let oneshot_mode = QuadAnimationMode::Oneshot {
+                            started_at,
+                            duration: max_dur,
+                            curve,
+                        };
+                        // Luminous gradient fill animated in place (zero view re-renders).
+                        let anim_fill = quad(
                             to_bounds,
                             Corners::all(radius),
-                            fill_color,
+                            luminous_fill_gradient(fill_color, is_dark),
                             Edges::default(),
                             transparent_black(),
                             BorderStyle::Solid,
                         );
                         window.paint_animated_quad(
-                            anim_quad,
-                            QuadAnimationMode::Oneshot {
-                                started_at,
-                                duration: max_dur,
-                                curve,
-                            },
+                            anim_fill,
+                            oneshot_mode,
                             from_bounds,
                             fill_color,
                             transparent_black(),
                         );
+                        // Matching top specular sheen animated in lockstep.
+                        let from_sheen = Bounds {
+                            origin: track_bounds.origin,
+                            size: Size::new(from_w, sheen_h),
+                        };
+                        let to_sheen = Bounds {
+                            origin: track_bounds.origin,
+                            size: Size::new(to_w, sheen_h),
+                        };
+                        let anim_sheen = quad(
+                            to_sheen,
+                            Corners::all(radius),
+                            linear_gradient(
+                                180.0,
+                                linear_color_stop(sheen_top, 0.0),
+                                linear_color_stop(sheen_bottom, 1.0),
+                            ),
+                            Edges::default(),
+                            transparent_black(),
+                            BorderStyle::Solid,
+                        );
+                        window.paint_animated_quad(
+                            anim_sheen,
+                            oneshot_mode,
+                            from_sheen,
+                            transparent_black(),
+                            transparent_black(),
+                        );
+                        active_oneshot = Some((from_bounds, to_bounds, oneshot_mode));
                     } else if to_w > px(0.) {
                         window.paint_quad(quad(
                             to_bounds,
@@ -630,7 +744,7 @@ impl RenderOnce for ProgressBar {
                         // Top specular sheen for tactile depth
                         let sheen_bounds = Bounds {
                             origin: to_bounds.origin,
-                            size: Size::new(to_w, (h * 0.45).max(px(1.))),
+                            size: Size::new(to_w, sheen_h),
                         };
                         window.paint_quad(quad(
                             sheen_bounds,
@@ -648,26 +762,32 @@ impl RenderOnce for ProgressBar {
                     to_w
                 };
 
-                // 3. Soft feathered traveling GPU shimmer sweep clipped strictly to the active filled span.
-                if shimmer && !reduce_motion && ratio > 0.0 && ratio < 1.0 && active_fill_w > px(16.) {
-                    let fill_clip = Bounds {
-                        origin: track_bounds.origin,
-                        size: Size::new(active_fill_w, h),
-                    };
-                    let outer_w = px((active_fill_w.0 * 0.42).clamp(36.0, 150.0));
-                    let inner_w = px(outer_w.0 * 0.46);
-                    let inner_pad = px((outer_w.0 - inner_w.0) * 0.5);
-                    let beam_color = Hsla::white();
-                    let outer_alpha = if is_dark { 0.07 } else { 0.11 };
-                    let inner_alpha = if is_dark { 0.09 } else { 0.13 };
-                    window.with_content_mask(Some(ContentMask::new(fill_clip)), |window| {
-                        // Outer soft halo
+                // Pass 4 & 5: Fill-clipped GPU shimmer, uniform fill-side notches, and inverted
+                // inside label text (`theme.primary_foreground`) masked to the exact live rounded
+                // fill geometry — so text color wipes cleanly across every character in lockstep
+                // with the animating fill bar (and stays crisp even when static at 50%).
+                let paint_fill_overlays = |window: &mut Window, cx: &mut App| {
+                    if shimmer
+                        && !reduce_motion
+                        && ratio > 0.0
+                        && ratio < 1.0
+                        && active_fill_w > px(16.)
+                    {
+                        let outer_w = px((active_fill_w.0 * 0.42).clamp(36.0, 150.0));
+                        let inner_w = px(outer_w.0 * 0.46);
+                        let inner_pad = px((outer_w.0 - inner_w.0) * 0.5);
+                        let beam_color = Hsla::white();
+                        let outer_alpha = if is_dark { 0.07 } else { 0.11 };
+                        let inner_alpha = if is_dark { 0.09 } else { 0.13 };
                         let from_outer = Bounds {
                             origin: point(track_bounds.origin.x - outer_w, track_bounds.origin.y),
                             size: Size::new(outer_w, h),
                         };
                         let to_outer = Bounds {
-                            origin: point(track_bounds.origin.x + active_fill_w, track_bounds.origin.y),
+                            origin: point(
+                                track_bounds.origin.x + active_fill_w,
+                                track_bounds.origin.y,
+                            ),
                             size: Size::new(outer_w, h),
                         };
                         window.paint_animated_quad(
@@ -689,7 +809,6 @@ impl RenderOnce for ProgressBar {
                             beam_color,
                             transparent_black(),
                         );
-                        // Inner bright core moving in lockstep
                         let from_inner = Bounds {
                             origin: point(
                                 track_bounds.origin.x - outer_w + inner_pad,
@@ -723,26 +842,29 @@ impl RenderOnce for ProgressBar {
                             beam_color,
                             transparent_black(),
                         );
-                    });
-                }
-
-                // 4. Optional notched step dividers across the track.
-                if let Some(n) = steps {
-                    let step_w = full_w.0 / n as f32;
-                    for i in 1..n {
-                        let x = track_bounds.origin.x + px(step_w * i as f32 - 0.75);
-                        window.paint_quad(quad(
-                            Bounds {
-                                origin: point(x, track_bounds.origin.y),
-                                size: Size::new(px(1.5), h),
-                            },
-                            Corners::default(),
-                            notch_color,
-                            Edges::default(),
-                            transparent_black(),
-                            BorderStyle::Solid,
-                        ));
                     }
+
+                    paint_notches(window);
+                    paint_inside_text(filled_text_color, window, cx);
+                };
+
+                if let Some((from_bounds, to_bounds, oneshot_mode)) = active_oneshot {
+                    let from_mask = ContentMask::rounded(from_bounds, Corners::all(radius));
+                    let to_mask = ContentMask::rounded(to_bounds, Corners::all(radius));
+                    window.with_animated_content_mask(from_mask, to_mask, oneshot_mode, |window| {
+                        paint_fill_overlays(window, cx);
+                    });
+                } else if active_fill_w > px(0.) {
+                    let fill_mask = ContentMask::rounded(
+                        Bounds {
+                            origin: track_bounds.origin,
+                            size: Size::new(active_fill_w, h),
+                        },
+                        Corners::all(radius),
+                    );
+                    window.with_content_mask(Some(fill_mask), |window| {
+                        paint_fill_overlays(window, cx);
+                    });
                 }
             },
         )
@@ -751,8 +873,6 @@ impl RenderOnce for ProgressBar {
         let show_header = self.label.is_some()
             || self.value_text.is_some()
             || (self.show_percentage && !self.label_inside);
-        let show_inside_label =
-            self.label_inside && !self.indeterminate && matches!(self.size, ComponentSize::Lg | ComponentSize::Xl);
 
         let mut root = div()
             .flex()
@@ -813,31 +933,7 @@ impl RenderOnce for ProgressBar {
                     .border_1()
                     .border_color(theme.border.opacity(if is_dark { 0.85 } else { 0.75 }))
                     .overflow_hidden()
-                    .child(track_canvas)
-                    .when(show_inside_label, |el| {
-                        let text_col = if ratio >= 0.52 {
-                            theme.primary_foreground
-                        } else {
-                            theme.foreground
-                        };
-                        el.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .font_features(tabular_numerals())
-                                .text_size(if self.size == ComponentSize::Xl {
-                                    px(11.5)
-                                } else {
-                                    px(10.5)
-                                })
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(text_col)
-                                .child(pct_str),
-                        )
-                    }),
+                    .child(track_canvas),
             )
             .when_some(self.description, |el, desc| {
                 el.child(
@@ -1864,5 +1960,273 @@ mod tests {
         cx.update(|cx| init_components(cx));
         let _ = cx.add_window_view(|_, _| ProgressShowcase);
         cx.run_until_parked();
+    }
+
+    #[test]
+    fn content_mask_animation_advances_sprites_and_preserves_gradient_quads() {
+        use crate::{
+            AtlasTextureId, AtlasTile, BackgroundTag, ContentMaskAnimation, MonochromeSprite,
+            Quad, ScaledPixels, Scene, SubpixelSprite, TileId, TransformationMatrix,
+        };
+
+        let mut scene = Scene::default();
+        let outer = ContentMask::rounded(
+            Bounds {
+                origin: point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                size: Size::new(ScaledPixels(400.0), ScaledPixels(22.0)),
+            },
+            Corners::all(ScaledPixels(11.0)),
+        );
+        let from_b = Bounds {
+            origin: point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size: Size::new(ScaledPixels(40.0), ScaledPixels(22.0)),
+        };
+        let to_b = Bounds {
+            origin: point(ScaledPixels(0.0), ScaledPixels(0.0)),
+            size: Size::new(ScaledPixels(360.0), ScaledPixels(22.0)),
+        };
+        let t0 = Instant::now();
+        let mode = QuadAnimationMode::Oneshot {
+            started_at: t0,
+            duration: Duration::from_millis(400),
+            curve: QuadAnimationCurve::from(SPRING_SMOOTH),
+        };
+        let grad = linear_gradient(
+            90.0,
+            linear_color_stop(Hsla::red(), 0.0),
+            linear_color_stop(Hsla::blue(), 1.0),
+        );
+        scene.insert_animated_quad(
+            Quad {
+                order: 0,
+                border_style: BorderStyle::Solid,
+                bounds: from_b,
+                content_mask: outer,
+                background: grad,
+                border_color: transparent_black(),
+                corner_radii: Corners::all(ScaledPixels(11.0)),
+                border_widths: Edges::default(),
+            },
+            crate::QuadAnimation {
+                mode,
+                from_bounds: from_b,
+                to_bounds: to_b,
+                from_background: Hsla::red(),
+                to_background: Hsla::red(),
+                from_border_color: transparent_black(),
+                to_border_color: transparent_black(),
+                quad_index: usize::MAX,
+                finished: false,
+            },
+        );
+
+        let dummy_tile = AtlasTile {
+            texture_id: AtlasTextureId {
+                index: 0,
+                kind: crate::AtlasTextureKind::Monochrome,
+            },
+            tile_id: TileId(0),
+            padding: 0,
+            bounds: Bounds::default(),
+        };
+        let glyph_bounds = Bounds {
+            origin: point(ScaledPixels(185.0), ScaledPixels(4.0)),
+            size: Size::new(ScaledPixels(30.0), ScaledPixels(14.0)),
+        };
+        scene.push_mask_animation(ContentMaskAnimation::new(
+            mode,
+            ContentMask::rounded(from_b, Corners::all(ScaledPixels(11.0))),
+            ContentMask::rounded(to_b, Corners::all(ScaledPixels(11.0))),
+            outer,
+        ));
+        scene.push_layer();
+        scene.insert_primitive(MonochromeSprite {
+            order: 0,
+            animation: Default::default(),
+            tile: dummy_tile,
+            bounds: glyph_bounds,
+            content_mask: outer,
+            color: Hsla::white(),
+            transformation: TransformationMatrix::unit(),
+        });
+        scene.insert_primitive(SubpixelSprite {
+            order: 0,
+            pad: 0,
+            tile: dummy_tile,
+            bounds: glyph_bounds,
+            content_mask: outer,
+            color: Hsla::white(),
+            transformation: TransformationMatrix::unit(),
+        });
+        scene.pop_layer();
+        scene.pop_mask_animation();
+        scene.finish();
+
+        let base_gen = scene.base_generation();
+        assert!(scene.animated_quad_range().is_some());
+        assert!(scene.animated_monochrome_sprite_range().is_some());
+        assert!(scene.animated_subpixel_sprite_range().is_some());
+
+        // Frame 0: sprite mask must start at from_b (40px), NOT to_b (360px).
+        assert!((scene.monochrome_sprites[0].content_mask.bounds.size.width.0 - 40.0).abs() < 0.01);
+        assert!((scene.subpixel_sprites[0].content_mask.bounds.size.width.0 - 40.0).abs() < 0.01);
+
+        // Mid-flight: sprite mask width matches fill quad width bit-for-bit, and gradient survives!
+        scene.advance_animations(
+            t0 + Duration::from_millis(120),
+            Duration::from_millis(120),
+        );
+        assert_eq!(scene.base_generation(), base_gen);
+        assert_eq!(scene.quads[0].background.tag, BackgroundTag::LinearGradient);
+        let fill_w = scene.quads[0].bounds.size.width.0;
+        assert!(fill_w > 60.0 && fill_w < 355.0, "expected mid-flight width, got {fill_w}");
+        assert!(
+            (scene.monochrome_sprites[0].content_mask.bounds.size.width.0 - fill_w).abs() < 0.01
+        );
+        assert!(
+            (scene.subpixel_sprites[0].content_mask.bounds.size.width.0 - fill_w).abs() < 0.01
+        );
+
+        // Settled: both reach 360px and animation disarms.
+        scene.advance_animations(
+            t0 + Duration::from_millis(500),
+            Duration::from_millis(500),
+        );
+        assert!((scene.quads[0].bounds.size.width.0 - 360.0).abs() < 0.01);
+        assert!((scene.monochrome_sprites[0].content_mask.bounds.size.width.0 - 360.0).abs() < 0.01);
+        assert!((scene.subpixel_sprites[0].content_mask.bounds.size.width.0 - 360.0).abs() < 0.01);
+        assert!(scene.animation_frame_interval().is_none());
+    }
+
+    #[gpui::test]
+    fn progress_bar_notches_have_uniform_device_pixel_width(cx: &mut TestAppContext) {
+        cx.update(|cx| init_components(cx));
+
+        struct NotchedView;
+        impl Render for NotchedView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .w(px(383.))
+                    .p(px(7.))
+                    .child(progress_bar(64.0).size(ComponentSize::Lg).steps(10))
+            }
+        }
+
+        let (_view, visual_cx) = cx.add_window_view(|_, _| NotchedView);
+        visual_cx.run_until_parked();
+
+        visual_cx.update(|window, _| {
+            let scene = &window.rendered_frame.scene;
+            // Notch quads are thin vertical solid rectangles with zero corner radii and height ~14px.
+            let notch_widths: Vec<f32> = scene
+                .quads
+                .iter()
+                .filter(|q| {
+                    q.corner_radii == Corners::default()
+                        && q.bounds.size.width.0 > 0.0
+                        && q.bounds.size.width.0 <= 6.0
+                        && q.bounds.size.height.0 >= 10.0
+                })
+                .map(|q| q.bounds.size.width.0)
+                .collect();
+            assert!(
+                notch_widths.len() >= 9,
+                "expected at least 9 notch quads, found {}",
+                notch_widths.len()
+            );
+            let first = notch_widths[0];
+            for w in &notch_widths {
+                assert!(
+                    (w - first).abs() < 1e-4,
+                    "all step notches must have identical device-pixel width, got {notch_widths:?}"
+                );
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn progress_bar_inside_label_mask_tracks_animation_without_rerender(cx: &mut TestAppContext) {
+        cx.update(|cx| init_components(cx));
+
+        struct JumpView {
+            value: f32,
+            renders: Rc<std::cell::Cell<usize>>,
+        }
+        impl Render for JumpView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                self.renders.set(self.renders.get() + 1);
+                div().w(px(400.)).p(px(12.)).child(
+                    progress_bar(self.value)
+                        .animated("pb-split-mask")
+                        .size(ComponentSize::Xl)
+                        .steps(10)
+                        .show_percentage(true)
+                        .precision(1)
+                        .label_inside(true),
+                )
+            }
+        }
+
+        let renders = Rc::new(std::cell::Cell::new(0));
+        let renders_ref = renders.clone();
+        let (view, visual_cx) = cx.add_window_view(move |_, _| JumpView {
+            value: 10.0,
+            renders: renders_ref,
+        });
+        visual_cx.run_until_parked();
+
+        // Jump from 10% -> 90%: animated fill + animated light-text ContentMask must start near 10%.
+        view.update(visual_cx, |v, cx| {
+            v.value = 90.0;
+            cx.notify();
+        });
+        visual_cx.run_until_parked();
+        let renders_after_jump = renders.get();
+
+        visual_cx.update(|window, cx| {
+            let scene = &window.rendered_frame.scene;
+            assert!(
+                scene.animated_quad_range().is_some(),
+                "jumping animated progress bar must register animated fill quad"
+            );
+            let mask_anims = scene.mask_animations();
+            assert_eq!(
+                mask_anims.len(),
+                1,
+                "jumping animated progress bar must register exactly 1 ContentMaskAnimation"
+            );
+            let mask_anim = &mask_anims[0];
+            assert!(
+                mask_anim.from_mask.bounds.size.width.0 < 100.0,
+                "from_mask must start near 10% fill, got {}px",
+                mask_anim.from_mask.bounds.size.width.0
+            );
+            assert!(
+                mask_anim.to_mask.bounds.size.width.0 > 300.0,
+                "to_mask must target ~90% fill, got {}px",
+                mask_anim.to_mask.bounds.size.width.0
+            );
+            assert!(
+                !mask_anim.quad_indices.is_empty(),
+                "fill-side overlays (notches) inside the animated mask must be bound"
+            );
+
+            // Immediately at frame 0, bound fill-side overlays must be clipped near 10%,
+            // NOT 90%, so centered inside text does not flip color prematurely.
+            let bound_quad = &scene.quads[mask_anim.quad_indices[0]];
+            assert!(
+                bound_quad.content_mask.bounds.size.width.0 < 100.0,
+                "frame-0 bound mask must start near 10% fill, got {}px",
+                bound_quad.content_mask.bounds.size.width.0
+            );
+
+            // Advancing scene animations must incur 0 view re-renders.
+            window.advance_scene_animations(cx);
+        });
+        assert_eq!(
+            renders.get(),
+            renders_after_jump,
+            "advancing animated inside-label mask must incur 0 view re-renders"
+        );
     }
 }

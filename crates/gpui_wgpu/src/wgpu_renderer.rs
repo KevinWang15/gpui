@@ -206,6 +206,12 @@ struct CachedSceneInstances {
     quads_len: usize,
     mono_sprites_offset: u64,
     mono_sprites_len: usize,
+    subpixel_sprites_offset: u64,
+    subpixel_sprites_len: usize,
+    polychrome_sprites_offset: u64,
+    polychrome_sprites_len: usize,
+    underlines_offset: u64,
+    underlines_len: usize,
     bindings: InstanceBindings,
 }
 
@@ -2250,6 +2256,9 @@ impl WgpuRendererCore {
             && cached.instance_buffer_generation == self.instance_buffer_generation
             && cached.quads_len == scene.quads.len()
             && cached.mono_sprites_len == scene.monochrome_sprites.len()
+            && cached.subpixel_sprites_len == scene.subpixel_sprites.len()
+            && cached.polychrome_sprites_len == scene.polychrome_sprites.len()
+            && cached.underlines_len == scene.underlines.len()
         {
             if let InstanceData::Storage(buffer) = &self.resources.instance_data {
                 if let Some(range) = scene.animated_quad_range()
@@ -2270,6 +2279,34 @@ impl WgpuRendererCore {
                     let bytes = unsafe { Self::instance_bytes(&scene.monochrome_sprites[range]) };
                     self.resources.queue.write_buffer(buffer, byte_offset, bytes);
                 }
+                if let Some(range) = scene.animated_subpixel_sprite_range()
+                    && !range.is_empty()
+                    && range.end <= scene.subpixel_sprites.len()
+                {
+                    let stride = std::mem::size_of::<gpui::SubpixelSprite>() as u64;
+                    let byte_offset = cached.subpixel_sprites_offset + (range.start as u64) * stride;
+                    let bytes = unsafe { Self::instance_bytes(&scene.subpixel_sprites[range]) };
+                    self.resources.queue.write_buffer(buffer, byte_offset, bytes);
+                }
+                if let Some(range) = scene.animated_polychrome_sprite_range()
+                    && !range.is_empty()
+                    && range.end <= scene.polychrome_sprites.len()
+                {
+                    let stride = std::mem::size_of::<gpui::PolychromeSprite>() as u64;
+                    let byte_offset =
+                        cached.polychrome_sprites_offset + (range.start as u64) * stride;
+                    let bytes = unsafe { Self::instance_bytes(&scene.polychrome_sprites[range]) };
+                    self.resources.queue.write_buffer(buffer, byte_offset, bytes);
+                }
+                if let Some(range) = scene.animated_underline_range()
+                    && !range.is_empty()
+                    && range.end <= scene.underlines.len()
+                {
+                    let stride = std::mem::size_of::<gpui::Underline>() as u64;
+                    let byte_offset = cached.underlines_offset + (range.start as u64) * stride;
+                    let bytes = unsafe { Self::instance_bytes(&scene.underlines[range]) };
+                    self.resources.queue.write_buffer(buffer, byte_offset, bytes);
+                }
             }
             let bindings = cached.bindings.clone();
             #[cfg(test)]
@@ -2281,7 +2318,14 @@ impl WgpuRendererCore {
 
         let buf_gen_before = self.instance_buffer_generation;
         let mut instance_offset = 0;
-        let (bindings, quads_offset, mono_sprites_offset) = self
+        let (
+            bindings,
+            quads_offset,
+            mono_sprites_offset,
+            subpixel_sprites_offset,
+            polychrome_sprites_offset,
+            underlines_offset,
+        ) = self
             .write_instances(scene, &mut instance_offset)
             .with_context(|| {
                 format!(
@@ -2312,6 +2356,12 @@ impl WgpuRendererCore {
                 quads_len: scene.quads.len(),
                 mono_sprites_offset,
                 mono_sprites_len: scene.monochrome_sprites.len(),
+                subpixel_sprites_offset,
+                subpixel_sprites_len: scene.subpixel_sprites.len(),
+                polychrome_sprites_offset,
+                polychrome_sprites_len: scene.polychrome_sprites.len(),
+                underlines_offset,
+                underlines_len: scene.underlines.len(),
                 bindings: bindings.clone(),
             });
         } else {
@@ -2950,7 +3000,7 @@ impl WgpuRendererCore {
         &mut self,
         scene: &Scene,
         instance_offset: &mut u64,
-    ) -> Result<(InstanceBindings, u64, u64)> {
+    ) -> Result<(InstanceBindings, u64, u64, u64, u64, u64)> {
         let (quads, quads_offset) = self.write_instance_binding_with_offset(
             "quads_bind_group",
             instance_offset,
@@ -2962,7 +3012,7 @@ impl WgpuRendererCore {
             &scene.shadows,
         )?;
         let path_tiles = self.write_path_tiles(scene, instance_offset)?;
-        let underlines = self.write_instance_binding(
+        let (underlines, underlines_offset) = self.write_instance_binding_with_offset(
             "underlines_bind_group",
             instance_offset,
             &scene.underlines,
@@ -2972,16 +3022,17 @@ impl WgpuRendererCore {
             instance_offset,
             &scene.monochrome_sprites,
         )?;
-        let subpixel_sprites = self.write_instance_binding(
+        let (subpixel_sprites, subpixel_sprites_offset) = self.write_instance_binding_with_offset(
             "subpixel_sprites_bind_group",
             instance_offset,
             &scene.subpixel_sprites,
         )?;
-        let polychrome_sprites = self.write_instance_binding(
-            "polychrome_sprites_bind_group",
-            instance_offset,
-            &scene.polychrome_sprites,
-        )?;
+        let (polychrome_sprites, polychrome_sprites_offset) = self
+            .write_instance_binding_with_offset(
+                "polychrome_sprites_bind_group",
+                instance_offset,
+                &scene.polychrome_sprites,
+            )?;
         Ok((
             InstanceBindings {
                 quads,
@@ -2994,6 +3045,9 @@ impl WgpuRendererCore {
             },
             quads_offset,
             mono_sprites_offset,
+            subpixel_sprites_offset,
+            polychrome_sprites_offset,
+            underlines_offset,
         ))
     }
 

@@ -10,7 +10,8 @@ use crate::{
     Action, ActiveRegionTransition, ActiveViewTransition, AnyDrag, AnyElement, AnyImageCache,
     AnyTooltip, AnyView, App,
     AppContext, Arena, Asset, AsyncWindowContext, AtlasTile, AvailableSpace, BackdropBlur,
-    Background, BorderStyle, Bounds, BoxShadow, Capslock, Context, Corners, CursorHideMode,
+    Background, BackgroundTag, BorderStyle, Bounds, BoxShadow, Capslock, ContentMaskAnimation,
+    Context, Corners, CursorHideMode,
     CursorStyle, Decorations, DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree,
     DisplayId, Edges, Effect, Entity, EntityId, EventEmitter, FULL_WINDOW_TRANSITION_ID,
     FileDropEvent, FontId, Global,
@@ -5571,6 +5572,43 @@ impl Window {
         }
     }
 
+    /// Paints elements under a zero-relayout scene-level animated [`ContentMask`] that
+    /// interpolates from `from_mask` to `to_mask` using `mode` on every frame without
+    /// triggering view re-renders or Taffy layout.
+    ///
+    /// Primitives painted inside `f` remain visible to paint-time culling within the outer
+    /// ancestor mask, and their per-primitive `content_mask` is updated in place during
+    /// [`Scene::advance_animations`] (always intersected with the outer ancestor mask).
+    pub fn with_animated_content_mask<R>(
+        &mut self,
+        from_mask: ContentMask<Pixels>,
+        to_mask: ContentMask<Pixels>,
+        mode: QuadAnimationMode,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+        let scale_factor = self.scale_factor();
+        let outer_mask = self.snapped_content_mask();
+        let snap_mask = |mask: ContentMask<Pixels>| -> ContentMask<ScaledPixels> {
+            let bounds = self.snap_bounds(mask.bounds);
+            let corner_radii = mask.corner_radii.scale(scale_factor);
+            ContentMask {
+                bounds,
+                corner_radii,
+            }
+        };
+        let animation = ContentMaskAnimation::new(
+            mode,
+            snap_mask(from_mask),
+            snap_mask(to_mask),
+            outer_mask,
+        );
+        self.next_frame.scene.push_mask_animation(animation);
+        let result = f(self);
+        self.next_frame.scene.pop_mask_animation();
+        result
+    }
+
     /// Updates the global element offset relative to the current offset. This is used to implement
     /// scrolling. This method should only be called during the prepaint phase of element drawing.
     pub fn with_element_offset<R>(
@@ -6198,16 +6236,26 @@ impl Window {
         let scale_factor = self.scale_factor();
         let to_bounds = self.snap_bounds(quad.bounds);
         let from_bounds = self.snap_bounds(from_bounds);
-        let to_bg = quad.background.solid.opacity(opacity);
+        let is_solid = matches!(quad.background.tag, BackgroundTag::Solid);
+        let to_bg = if is_solid {
+            quad.background.solid.opacity(opacity)
+        } else {
+            from_background.opacity(opacity)
+        };
         let from_bg = from_background.opacity(opacity);
         let to_border = quad.border_color.opacity(opacity);
         let from_border = from_border_color.opacity(opacity);
+        let initial_bg = if is_solid {
+            from_bg.into()
+        } else {
+            quad.background.opacity(opacity)
+        };
 
         let scene_quad = Quad {
             order: 0,
             bounds: from_bounds,
             content_mask: self.snapped_content_mask(),
-            background: from_bg.into(),
+            background: initial_bg,
             border_color: from_border,
             corner_radii: quad.corner_radii.scale(scale_factor),
             border_widths: self.snap_border_widths(quad.border_widths),
