@@ -1066,8 +1066,39 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
                                     .spacing(px(12.))
                                     .child(
                                         progress_bar(app.synced_progress)
-                                            .label("Synced Progress")
-                                            .show_percentage(true),
+                                            .animated("od-synced-progress")
+                                            .size(ComponentSize::Md)
+                                            .shimmer(true)
+                                            .label("Synced Active Progress")
+                                            .show_percentage(true)
+                                            .precision(1),
+                                    )
+                                    .child(
+                                        progress_bar(0.0)
+                                            .size(ComponentSize::Lg)
+                                            .label("Stacked Multi-Segment Job Breakdown")
+                                            .value_text("860 / 1,000 items")
+                                            .shimmer(true)
+                                            .show_percentage(true)
+                                            .show_legend(true)
+                                            .segments([
+                                                ProgressSegment::new(62.0)
+                                                    .success()
+                                                    .label("Done"),
+                                                ProgressSegment::new(18.0)
+                                                    .info()
+                                                    .label("Skipped"),
+                                                ProgressSegment::new(6.0)
+                                                    .destructive()
+                                                    .label("Failed"),
+                                            ]),
+                                    )
+                                    .child(
+                                        progress_bar(0.0)
+                                            .size(ComponentSize::Sm)
+                                            .info()
+                                            .indeterminate(true)
+                                            .label("Indeterminate Scan"),
                                     )
                                     .child(
                                         h_stack()

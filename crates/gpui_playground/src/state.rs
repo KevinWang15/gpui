@@ -251,6 +251,11 @@ pub struct PlaygroundApp {
     pub selected_plan: &'static str,
     pub demo_slider: Entity<SliderState>,
     pub synced_progress: f32,
+    pub progress_shimmer: bool,
+    pub progress_indeterminate: bool,
+    pub progress_label_inside: bool,
+    pub progress_steps: bool,
+    pub progress_tone: ProgressTone,
 
     // Select & ComboBox workbench state
     pub role_select: Entity<SelectState<&'static str>>,
@@ -3460,6 +3465,11 @@ impl PlaygroundApp {
             selected_plan: "pro",
             demo_slider,
             synced_progress: 64.0,
+            progress_shimmer: true,
+            progress_indeterminate: false,
+            progress_label_inside: false,
+            progress_steps: false,
+            progress_tone: ProgressTone::Primary,
 
             role_select,
             country_select,

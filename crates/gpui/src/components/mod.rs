@@ -173,8 +173,8 @@ pub use extras::{
     float_button, float_button_group, qr_code, watermark,
 };
 pub use feedback::{
-    EmptyState, ProgressBar, ProgressRing, Skeleton, Spinner, SpinnerVariant, empty_state,
-    progress_bar, progress_ring, skeleton, spinner,
+    EmptyState, ProgressBar, ProgressRing, ProgressSegment, ProgressTone, Skeleton, Spinner,
+    SpinnerVariant, empty_state, progress_bar, progress_ring, skeleton, spinner,
 };
 pub use field::{Field, Kbd, Label, field, kbd, label};
 pub use file_dropzone::{

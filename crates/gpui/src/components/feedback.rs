@@ -10,14 +10,15 @@ use scheduler::Instant;
 use smallvec::SmallVec;
 
 use crate::{
-    AnyElement, App, BorderStyle, Bounds, Corners, Edges, ElementId, FontWeight, Hsla,
-    IntoElement, PathBuilder, Pixels, Point, QuadAnimationCurve, QuadAnimationMode, RenderOnce,
-    SharedString, Size, StyleRefinement, Styled, Window, canvas, div, point, prelude::*, px, quad,
-    relative, transparent_black,
+    AnyElement, App, Background, BorderStyle, Bounds, ContentMask, Corners, Edges, ElementId,
+    FontWeight, Hsla, IntoElement, PathBuilder, Pixels, Point, QuadAnimationCurve,
+    QuadAnimationMode, RenderOnce, SharedString, Size, StyleRefinement, Styled, Window, canvas,
+    div, linear_color_stop, linear_gradient, point, prelude::*, px, quad, relative,
+    transparent_black,
 };
 use crate::icons::{Icon, IconSize, LucideIcon};
 
-use super::theme::{ActiveTheme, ComponentSize, SPRING_SMOOTH, tabular_numerals};
+use super::theme::{ActiveTheme, ComponentSize, SPRING_SMOOTH, Theme, ThemeMode, tabular_numerals};
 
 struct ProgressAnimState {
     last_ratio: f32,
@@ -27,17 +28,156 @@ struct ProgressAnimState {
 
 const PROGRESS_ANIM_MAX_MS: u64 = 650;
 
-/// Determinate progress bar with optional label, percentage readout, custom color,
-/// and optional smooth spring width animation via [`ProgressBar::animated`].
+/// Semantic color tone for [`ProgressBar`] and [`ProgressSegment`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ProgressTone {
+    /// Theme primary accent (default).
+    #[default]
+    Primary,
+    /// Success / completed green.
+    Success,
+    /// Warning / caution amber.
+    Warning,
+    /// Error / destructive red.
+    Destructive,
+    /// Informational blue.
+    Info,
+}
+
+impl ProgressTone {
+    /// Resolves this tone to its theme color.
+    pub fn color(self, theme: &Theme) -> Hsla {
+        match self {
+            Self::Primary => theme.primary,
+            Self::Success => theme.success,
+            Self::Warning => theme.warning,
+            Self::Destructive => theme.destructive,
+            Self::Info => theme.info,
+        }
+    }
+}
+
+/// One colored segment inside a multi-segment stacked [`ProgressBar`].
+#[derive(Clone, Debug)]
+pub struct ProgressSegment {
+    /// Segment magnitude in the same unit as [`ProgressBar::max`].
+    pub value: f32,
+    /// Semantic tone used when `color` is `None`.
+    pub tone: ProgressTone,
+    /// Optional explicit color override.
+    pub color: Option<Hsla>,
+    /// Optional legend label displayed when [`ProgressBar::show_legend`] is enabled.
+    pub label: Option<SharedString>,
+}
+
+impl ProgressSegment {
+    /// Creates a new stacked progress segment with magnitude `value`.
+    pub fn new(value: f32) -> Self {
+        Self {
+            value,
+            tone: ProgressTone::Primary,
+            color: None,
+            label: None,
+        }
+    }
+
+    /// Sets the semantic color tone for this segment.
+    pub fn tone(mut self, tone: ProgressTone) -> Self {
+        self.tone = tone;
+        self
+    }
+
+    /// Shorthand for [`ProgressTone::Success`].
+    pub fn success(self) -> Self {
+        self.tone(ProgressTone::Success)
+    }
+
+    /// Shorthand for [`ProgressTone::Warning`].
+    pub fn warning(self) -> Self {
+        self.tone(ProgressTone::Warning)
+    }
+
+    /// Shorthand for [`ProgressTone::Destructive`].
+    pub fn destructive(self) -> Self {
+        self.tone(ProgressTone::Destructive)
+    }
+
+    /// Shorthand for [`ProgressTone::Info`].
+    pub fn info(self) -> Self {
+        self.tone(ProgressTone::Info)
+    }
+
+    /// Sets an explicit fill color for this segment.
+    pub fn color(mut self, color: impl Into<Hsla>) -> Self {
+        self.color = Some(color.into());
+        self
+    }
+
+    /// Sets an optional label shown in the stacked legend.
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    fn resolved_color(&self, theme: &Theme) -> Hsla {
+        self.color.unwrap_or_else(|| self.tone.color(theme))
+    }
+}
+
+fn luminous_fill_gradient(base: Hsla, is_dark: bool) -> Background {
+    let start = Hsla {
+        l: (base.l - if is_dark { 0.04 } else { 0.02 }).clamp(0.05, 0.94),
+        ..base
+    };
+    let end = Hsla {
+        h: (base.h + 0.028).rem_euclid(1.0),
+        s: (base.s + 0.05).min(1.0),
+        l: (base.l + if is_dark { 0.08 } else { 0.06 }).clamp(0.08, 0.95),
+        ..base
+    };
+    linear_gradient(
+        90.0,
+        linear_color_stop(start, 0.0),
+        linear_color_stop(end, 1.0),
+    )
+}
+
+fn format_percentage(ratio: f32, precision: usize) -> String {
+    let pct = (ratio.clamp(0.0, 1.0) * 100.0).clamp(0.0, 100.0);
+    match precision.min(2) {
+        0 => format!("{}%", pct.round() as u32),
+        1 => format!("{pct:.1}%"),
+        _ => format!("{pct:.2}%"),
+    }
+}
+
+/// Tactile GPU-accelerated progress bar supporting:
+/// - Smooth spring interpolation via [`ProgressBar::animated`]
+/// - Semantic tones ([`ProgressTone`]) with luminous gradient fill and top specular highlight
+/// - Zero-relayout GPU traveling shimmer ([`ProgressBar::shimmer`]) for active work
+/// - Zero-relayout GPU indeterminate pill ([`ProgressBar::indeterminate`])
+/// - Multi-segment stacked breakdowns ([`ProgressBar::segments`]) with optional legend
+/// - Notched step dividers ([`ProgressBar::steps`]), tabular decimal precision, inside-bar labels,
+///   value text, and captions.
 #[derive(IntoElement)]
 pub struct ProgressBar {
     id: Option<ElementId>,
     value: f32,
     max: f32,
     size: ComponentSize,
+    tone: ProgressTone,
     color: Option<Hsla>,
     label: Option<SharedString>,
+    description: Option<SharedString>,
+    value_text: Option<SharedString>,
     show_percentage: bool,
+    precision: usize,
+    label_inside: bool,
+    indeterminate: bool,
+    shimmer: bool,
+    steps: Option<usize>,
+    segments: Vec<ProgressSegment>,
+    show_legend: bool,
     style: StyleRefinement,
 }
 
@@ -54,9 +194,19 @@ impl ProgressBar {
             value,
             max: 100.0,
             size: ComponentSize::Md,
+            tone: ProgressTone::Primary,
             color: None,
             label: None,
+            description: None,
+            value_text: None,
             show_percentage: false,
+            precision: 0,
+            label_inside: false,
+            indeterminate: false,
+            shimmer: false,
+            steps: None,
+            segments: Vec::new(),
+            show_legend: false,
             style: StyleRefinement::default(),
         }
     }
@@ -69,7 +219,11 @@ impl ProgressBar {
 
     /// Sets the maximum value (default `100.0`).
     pub fn max(mut self, max: f32) -> Self {
-        self.max = max.max(f32::EPSILON);
+        self.max = if max.is_finite() && max > f32::EPSILON {
+            max
+        } else {
+            100.0
+        };
         self
     }
 
@@ -79,7 +233,33 @@ impl ProgressBar {
         self
     }
 
-    /// Overrides the fill bar color.
+    /// Sets the semantic color tone (`Primary`, `Success`, `Warning`, `Destructive`, `Info`).
+    pub fn tone(mut self, tone: ProgressTone) -> Self {
+        self.tone = tone;
+        self
+    }
+
+    /// Shorthand for [`ProgressTone::Success`].
+    pub fn success(self) -> Self {
+        self.tone(ProgressTone::Success)
+    }
+
+    /// Shorthand for [`ProgressTone::Warning`].
+    pub fn warning(self) -> Self {
+        self.tone(ProgressTone::Warning)
+    }
+
+    /// Shorthand for [`ProgressTone::Destructive`].
+    pub fn destructive(self) -> Self {
+        self.tone(ProgressTone::Destructive)
+    }
+
+    /// Shorthand for [`ProgressTone::Info`].
+    pub fn info(self) -> Self {
+        self.tone(ProgressTone::Info)
+    }
+
+    /// Overrides the fill bar color directly.
     pub fn color(mut self, color: impl Into<Hsla>) -> Self {
         self.color = Some(color.into());
         self
@@ -91,9 +271,68 @@ impl ProgressBar {
         self
     }
 
-    /// Shows the rounded percentage above the right side of the track.
+    /// Sets a subtle caption below the progress track (e.g. throughput / ETA).
+    pub fn description(mut self, description: impl Into<SharedString>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    /// Sets a right-aligned formatted readout above the track (e.g. `"12,450 / 20,000,000"`).
+    pub fn value_text(mut self, text: impl Into<SharedString>) -> Self {
+        self.value_text = Some(text.into());
+        self
+    }
+
+    /// Shows the tabular percentage readout above the right side of the track.
     pub fn show_percentage(mut self, show: bool) -> Self {
         self.show_percentage = show;
+        self
+    }
+
+    /// Sets decimal places for percentage formatting (`0`, `1`, or `2`; default `0`).
+    pub fn precision(mut self, decimals: usize) -> Self {
+        self.precision = decimals.min(2);
+        self
+    }
+
+    /// Renders a centered percentage label inside the track (best paired with `Lg` or `Xl`).
+    pub fn label_inside(mut self, inside: bool) -> Self {
+        self.label_inside = inside;
+        self
+    }
+
+    /// Switches to a GPU-animated sliding indeterminate capsule for unknown-duration tasks.
+    pub fn indeterminate(mut self, indeterminate: bool) -> Self {
+        self.indeterminate = indeterminate;
+        self
+    }
+
+    /// Enables a zero-relayout GPU traveling light shimmer across the active fill while running.
+    pub fn shimmer(mut self, shimmer: bool) -> Self {
+        self.shimmer = shimmer;
+        self
+    }
+
+    /// Alias for [`ProgressBar::shimmer`] to convey active in-progress motion.
+    pub fn active(self, active: bool) -> Self {
+        self.shimmer(active)
+    }
+
+    /// Overlays `count` equal notched step cells across the progress track (`count >= 2`).
+    pub fn steps(mut self, count: usize) -> Self {
+        self.steps = (count >= 2).then_some(count.min(24));
+        self
+    }
+
+    /// Switches the bar into multi-segment stacked mode (e.g. Done / Skipped / Failed).
+    pub fn segments(mut self, segments: impl IntoIterator<Item = ProgressSegment>) -> Self {
+        self.segments = segments.into_iter().collect();
+        self
+    }
+
+    /// Displays a compact color-dot legend beneath stacked [`ProgressBar::segments`].
+    pub fn show_legend(mut self, show: bool) -> Self {
+        self.show_legend = show;
         self
     }
 }
@@ -107,36 +346,61 @@ impl Styled for ProgressBar {
 impl RenderOnce for ProgressBar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = cx.theme();
-        let ratio = (self.value / self.max).clamp(0.0, 1.0);
-        let pct_int = (ratio * 100.0).round() as u32;
-        let height = match self.size {
-            ComponentSize::Xs => px(4.),
-            ComponentSize::Sm => px(6.),
-            ComponentSize::Md => px(8.),
-            ComponentSize::Lg => px(12.),
-            ComponentSize::Xl => px(16.),
-        };
-        let fill_color = self.color.unwrap_or(theme.primary);
+        let is_dark = theme.mode == ThemeMode::Dark;
         let reduce_motion = cx.reduce_motion();
+        let max_val = self.max.max(f32::EPSILON);
 
-        let fill_element = if let Some(anim_id) = self.id {
-            let state_entity = window.use_keyed_state(
-                (anim_id, "gpu-progress-anim"),
-                cx,
-                |_, _| {
-                    Rc::new(RefCell::new(ProgressAnimState {
-                        last_ratio: ratio,
-                        from_ratio: ratio,
-                        started_at: None,
-                    }))
-                },
-            );
-            let state_rc = state_entity.read(cx).clone();
-            let now = cx.background_executor().now();
-            let max_dur = Duration::from_millis(PROGRESS_ANIM_MAX_MS);
-            let curve = QuadAnimationCurve::from(SPRING_SMOOTH);
+        let sanitized_value = if self.value.is_finite() {
+            self.value.max(0.0)
+        } else {
+            0.0
+        };
+        let has_segments = !self.segments.is_empty();
+        let segment_sum: f32 = self
+            .segments
+            .iter()
+            .map(|s| if s.value.is_finite() { s.value.max(0.0) } else { 0.0 })
+            .sum();
+        let ratio = if self.indeterminate {
+            0.0
+        } else if has_segments {
+            (segment_sum / max_val).clamp(0.0, 1.0)
+        } else {
+            (sanitized_value / max_val).clamp(0.0, 1.0)
+        };
 
-            let (from_ratio, active_start) = {
+        let height = match self.size {
+            ComponentSize::Xs => px(5.),
+            ComponentSize::Sm => px(7.),
+            ComponentSize::Md => px(10.),
+            ComponentSize::Lg => px(16.),
+            ComponentSize::Xl => px(22.),
+        };
+        let fill_color = self.color.unwrap_or_else(|| self.tone.color(&theme));
+        let pct_str = format_percentage(ratio, self.precision);
+        let steps = self.steps;
+        let shimmer = self.shimmer;
+        let indeterminate = self.indeterminate;
+        let notch_color = theme.background.opacity(if is_dark { 0.85 } else { 0.9 });
+        let sheen_top = Hsla::white().opacity(if is_dark { 0.18 } else { 0.28 });
+        let sheen_bottom = Hsla::white().opacity(0.0);
+
+        // Resolve optional spring transition state for determinate/stacked bars.
+        let anim_transition: Option<(f32, Option<Instant>)> = if !indeterminate {
+            self.id.map(|anim_id| {
+                let state_entity =
+                    window.use_keyed_state((anim_id, "gpu-progress-anim"), cx, |_, _| {
+                        Rc::new(RefCell::new(ProgressAnimState {
+                            last_ratio: ratio,
+                            from_ratio: ratio,
+                            started_at: None,
+                        }))
+                    });
+                let state_rc = state_entity.read(cx).clone();
+                let now = cx.background_executor().now();
+                let max_dur = Duration::from_millis(PROGRESS_ANIM_MAX_MS);
+                let curve = QuadAnimationCurve::from(SPRING_SMOOTH);
+
                 let mut st = state_rc.borrow_mut();
                 if (st.last_ratio - ratio).abs() > 0.0005 {
                     let current = if let Some(started) = st.started_at {
@@ -156,92 +420,461 @@ impl RenderOnce for ProgressBar {
                         && (st.from_ratio - ratio).abs() > 0.0005
                 });
                 (st.from_ratio, active)
-            };
+            })
+        } else {
+            None
+        };
 
-            canvas(
-                |_, _, _| {},
-                move |track_bounds, _, window, _| {
-                    let full_w = track_bounds.size.width;
-                    let radius = track_bounds.size.height * 0.5;
-                    let make_bounds = |r: f32| Bounds {
-                        origin: track_bounds.origin,
-                        size: Size::new(px(full_w.0 * r.clamp(0.0, 1.0)), track_bounds.size.height),
-                    };
-                    let to_bounds = make_bounds(ratio);
-                    let fill_quad = quad(
-                        to_bounds,
-                        Corners::all(radius),
-                        fill_color,
-                        Edges::default(),
-                        transparent_black(),
-                        BorderStyle::Solid,
-                    );
-                    if let Some(started_at) = active_start {
+        // Precompute segment (ratio_span, color) pairs for the GPU paint closure.
+        let resolved_segments: SmallVec<[(f32, Hsla); 6]> = if has_segments && segment_sum > 0.0 {
+            let scale = if segment_sum > max_val {
+                max_val / segment_sum
+            } else {
+                1.0
+            };
+            self.segments
+                .iter()
+                .filter_map(|s| {
+                    let v = if s.value.is_finite() { s.value.max(0.0) } else { 0.0 };
+                    let frac = (v * scale / max_val).clamp(0.0, 1.0);
+                    (frac > 0.0).then_some((frac, s.resolved_color(&theme)))
+                })
+                .collect()
+        } else {
+            SmallVec::new()
+        };
+
+        let legend_items: SmallVec<[(Hsla, SharedString, f32); 6]> = if self.show_legend && has_segments {
+            self.segments
+                .iter()
+                .filter_map(|s| {
+                    let label = s.label.clone()?;
+                    let v = if s.value.is_finite() { s.value.max(0.0) } else { 0.0 };
+                    Some((s.resolved_color(&theme), label, (v / max_val).clamp(0.0, 1.0)))
+                })
+                .collect()
+        } else {
+            SmallVec::new()
+        };
+
+        let max_dur = Duration::from_millis(PROGRESS_ANIM_MAX_MS);
+        let curve = QuadAnimationCurve::from(SPRING_SMOOTH);
+
+        let track_canvas = canvas(
+            |_, _, _| {},
+            move |track_bounds, _, window, _| {
+                let full_w = track_bounds.size.width;
+                let h = track_bounds.size.height;
+                if full_w <= px(0.) || h <= px(0.) {
+                    return;
+                }
+                let radius = h * 0.5;
+
+                // 1. Indeterminate gliding pill (zero CPU relayout).
+                if indeterminate {
+                    let pill_w = px((full_w.0 * 0.34).clamp(28.0, 180.0).min(full_w.0));
+                    if reduce_motion {
+                        let static_bounds = Bounds {
+                            origin: point(track_bounds.origin.x + (full_w - pill_w) * 0.5, track_bounds.origin.y),
+                            size: Size::new(pill_w, h),
+                        };
+                        window.paint_quad(quad(
+                            static_bounds,
+                            Corners::all(radius),
+                            luminous_fill_gradient(fill_color, is_dark),
+                            Edges::default(),
+                            transparent_black(),
+                            BorderStyle::Solid,
+                        ));
+                    } else {
+                        let from_b = Bounds {
+                            origin: point(track_bounds.origin.x - pill_w * 0.2, track_bounds.origin.y),
+                            size: Size::new(pill_w, h),
+                        };
+                        let to_b = Bounds {
+                            origin: point(
+                                track_bounds.origin.x + full_w - pill_w * 0.8,
+                                track_bounds.origin.y,
+                            ),
+                            size: Size::new(pill_w, h),
+                        };
+                        let q = quad(
+                            to_b,
+                            Corners::all(radius),
+                            fill_color,
+                            Edges::default(),
+                            transparent_black(),
+                            BorderStyle::Solid,
+                        );
                         window.paint_animated_quad(
-                            fill_quad,
+                            q,
+                            QuadAnimationMode::SyncedWave {
+                                period: Duration::from_millis(1350),
+                                phase_offset: 0.0,
+                                min_alpha: 0.78,
+                                max_alpha: 1.0,
+                            },
+                            from_b,
+                            fill_color,
+                            transparent_black(),
+                        );
+                    }
+                    return;
+                }
+
+                // 2. Multi-segment stacked bar OR single determinate fill.
+                let min_sliver = h.min(full_w);
+                let fill_w_for = |r: f32| -> Pixels {
+                    if r <= 0.0 {
+                        px(0.)
+                    } else {
+                        px((full_w.0 * r.clamp(0.0, 1.0)).max(min_sliver.0).min(full_w.0))
+                    }
+                };
+
+                let active_fill_w = if !resolved_segments.is_empty() {
+                    let gap = if resolved_segments.len() > 1 { px(1.5) } else { px(0.) };
+                    let mut cursor_x = track_bounds.origin.x;
+                    let total_segs = resolved_segments.len();
+                    for (idx, &(frac, seg_color)) in resolved_segments.iter().enumerate() {
+                        let raw_w = px(full_w.0 * frac);
+                        let is_first = idx == 0;
+                        let is_last = idx + 1 == total_segs;
+                        let seg_w = if is_last {
+                            (track_bounds.origin.x + fill_w_for(ratio) - cursor_x).max(px(2.))
+                        } else {
+                            (raw_w - gap).max(px(2.))
+                        };
+                        let remaining = (track_bounds.origin.x + full_w - cursor_x).max(px(0.));
+                        let seg_w = seg_w.min(remaining);
+                        if seg_w <= px(0.) {
+                            break;
+                        }
+                        let seg_bounds = Bounds {
+                            origin: point(cursor_x, track_bounds.origin.y),
+                            size: Size::new(seg_w, h),
+                        };
+                        let corners = Corners {
+                            top_left: if is_first { radius } else { px(1.5) },
+                            bottom_left: if is_first { radius } else { px(1.5) },
+                            top_right: if is_last { radius } else { px(1.5) },
+                            bottom_right: if is_last { radius } else { px(1.5) },
+                        };
+                        window.paint_quad(quad(
+                            seg_bounds,
+                            corners,
+                            luminous_fill_gradient(seg_color, is_dark),
+                            Edges::default(),
+                            transparent_black(),
+                            BorderStyle::Solid,
+                        ));
+                        // Top specular sheen
+                        let sheen_bounds = Bounds {
+                            origin: seg_bounds.origin,
+                            size: Size::new(seg_w, (h * 0.45).max(px(1.))),
+                        };
+                        window.paint_quad(quad(
+                            sheen_bounds,
+                            corners,
+                            linear_gradient(
+                                180.0,
+                                linear_color_stop(sheen_top, 0.0),
+                                linear_color_stop(sheen_bottom, 1.0),
+                            ),
+                            Edges::default(),
+                            transparent_black(),
+                            BorderStyle::Solid,
+                        ));
+                        cursor_x += seg_w + gap;
+                    }
+                    (cursor_x - track_bounds.origin.x).min(full_w)
+                } else {
+                    let to_w = fill_w_for(ratio);
+                    let to_bounds = Bounds {
+                        origin: track_bounds.origin,
+                        size: Size::new(to_w, h),
+                    };
+                    if let Some((from_ratio, Some(started_at))) = anim_transition {
+                        let from_bounds = Bounds {
+                            origin: track_bounds.origin,
+                            size: Size::new(fill_w_for(from_ratio), h),
+                        };
+                        let anim_quad = quad(
+                            to_bounds,
+                            Corners::all(radius),
+                            fill_color,
+                            Edges::default(),
+                            transparent_black(),
+                            BorderStyle::Solid,
+                        );
+                        window.paint_animated_quad(
+                            anim_quad,
                             QuadAnimationMode::Oneshot {
                                 started_at,
                                 duration: max_dur,
                                 curve,
                             },
-                            make_bounds(from_ratio),
+                            from_bounds,
                             fill_color,
                             transparent_black(),
                         );
-                    } else if to_bounds.size.width > px(0.) {
-                        window.paint_quad(fill_quad);
+                    } else if to_w > px(0.) {
+                        window.paint_quad(quad(
+                            to_bounds,
+                            Corners::all(radius),
+                            luminous_fill_gradient(fill_color, is_dark),
+                            Edges::default(),
+                            transparent_black(),
+                            BorderStyle::Solid,
+                        ));
+                        // Top specular sheen for tactile depth
+                        let sheen_bounds = Bounds {
+                            origin: to_bounds.origin,
+                            size: Size::new(to_w, (h * 0.45).max(px(1.))),
+                        };
+                        window.paint_quad(quad(
+                            sheen_bounds,
+                            Corners::all(radius),
+                            linear_gradient(
+                                180.0,
+                                linear_color_stop(sheen_top, 0.0),
+                                linear_color_stop(sheen_bottom, 1.0),
+                            ),
+                            Edges::default(),
+                            transparent_black(),
+                            BorderStyle::Solid,
+                        ));
                     }
-                },
-            )
-            .size_full()
-            .into_any_element()
-        } else {
-            div()
-                .h_full()
-                .w(relative(ratio))
-                .rounded_full()
-                .bg(fill_color)
-                .into_any_element()
-        };
+                    to_w
+                };
+
+                // 3. Soft feathered traveling GPU shimmer sweep clipped strictly to the active filled span.
+                if shimmer && !reduce_motion && ratio > 0.0 && ratio < 1.0 && active_fill_w > px(16.) {
+                    let fill_clip = Bounds {
+                        origin: track_bounds.origin,
+                        size: Size::new(active_fill_w, h),
+                    };
+                    let outer_w = px((active_fill_w.0 * 0.42).clamp(36.0, 150.0));
+                    let inner_w = px(outer_w.0 * 0.46);
+                    let inner_pad = px((outer_w.0 - inner_w.0) * 0.5);
+                    let beam_color = Hsla::white();
+                    let outer_alpha = if is_dark { 0.07 } else { 0.11 };
+                    let inner_alpha = if is_dark { 0.09 } else { 0.13 };
+                    window.with_content_mask(Some(ContentMask::new(fill_clip)), |window| {
+                        // Outer soft halo
+                        let from_outer = Bounds {
+                            origin: point(track_bounds.origin.x - outer_w, track_bounds.origin.y),
+                            size: Size::new(outer_w, h),
+                        };
+                        let to_outer = Bounds {
+                            origin: point(track_bounds.origin.x + active_fill_w, track_bounds.origin.y),
+                            size: Size::new(outer_w, h),
+                        };
+                        window.paint_animated_quad(
+                            quad(
+                                to_outer,
+                                Corners::all(radius),
+                                beam_color,
+                                Edges::default(),
+                                transparent_black(),
+                                BorderStyle::Solid,
+                            ),
+                            QuadAnimationMode::SyncedWave {
+                                period: Duration::from_millis(1800),
+                                phase_offset: 0.0,
+                                min_alpha: 0.0,
+                                max_alpha: outer_alpha,
+                            },
+                            from_outer,
+                            beam_color,
+                            transparent_black(),
+                        );
+                        // Inner bright core moving in lockstep
+                        let from_inner = Bounds {
+                            origin: point(
+                                track_bounds.origin.x - outer_w + inner_pad,
+                                track_bounds.origin.y,
+                            ),
+                            size: Size::new(inner_w, h),
+                        };
+                        let to_inner = Bounds {
+                            origin: point(
+                                track_bounds.origin.x + active_fill_w + inner_pad,
+                                track_bounds.origin.y,
+                            ),
+                            size: Size::new(inner_w, h),
+                        };
+                        window.paint_animated_quad(
+                            quad(
+                                to_inner,
+                                Corners::all(radius),
+                                beam_color,
+                                Edges::default(),
+                                transparent_black(),
+                                BorderStyle::Solid,
+                            ),
+                            QuadAnimationMode::SyncedWave {
+                                period: Duration::from_millis(1800),
+                                phase_offset: 0.0,
+                                min_alpha: 0.0,
+                                max_alpha: inner_alpha,
+                            },
+                            from_inner,
+                            beam_color,
+                            transparent_black(),
+                        );
+                    });
+                }
+
+                // 4. Optional notched step dividers across the track.
+                if let Some(n) = steps {
+                    let step_w = full_w.0 / n as f32;
+                    for i in 1..n {
+                        let x = track_bounds.origin.x + px(step_w * i as f32 - 0.75);
+                        window.paint_quad(quad(
+                            Bounds {
+                                origin: point(x, track_bounds.origin.y),
+                                size: Size::new(px(1.5), h),
+                            },
+                            Corners::default(),
+                            notch_color,
+                            Edges::default(),
+                            transparent_black(),
+                            BorderStyle::Solid,
+                        ));
+                    }
+                }
+            },
+        )
+        .size_full();
+
+        let show_header = self.label.is_some()
+            || self.value_text.is_some()
+            || (self.show_percentage && !self.label_inside);
+        let show_inside_label =
+            self.label_inside && !self.indeterminate && matches!(self.size, ComponentSize::Lg | ComponentSize::Xl);
 
         let mut root = div()
             .flex()
             .flex_col()
             .gap(px(6.))
             .w_full()
-            .when(self.label.is_some() || self.show_percentage, |el| {
+            .when(show_header, |el| {
                 el.child(
                     div()
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap(px(8.))
                         .text_size(px(13.))
                         .child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.foreground)
                                 .children(self.label),
                         )
-                        .when(self.show_percentage, |el| {
-                            el.child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!("{pct_int}%")),
-                            )
-                        }),
+                        .child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.))
+                                .flex_shrink_0()
+                                .font_features(tabular_numerals())
+                                .when_some(self.value_text, |row, vt| {
+                                    row.child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(theme.muted_foreground)
+                                            .child(vt),
+                                    )
+                                })
+                                .when(self.show_percentage && !self.label_inside && !self.indeterminate, |row| {
+                                    row.child(
+                                        div()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(theme.foreground)
+                                            .child(pct_str.clone()),
+                                    )
+                                }),
+                        ),
                 )
             })
             .child(
                 div()
+                    .relative()
                     .w_full()
                     .h(height)
                     .rounded_full()
                     .bg(theme.surface_muted)
+                    .border_1()
+                    .border_color(theme.border.opacity(if is_dark { 0.85 } else { 0.75 }))
                     .overflow_hidden()
-                    .child(fill_element),
-            );
+                    .child(track_canvas)
+                    .when(show_inside_label, |el| {
+                        let text_col = if ratio >= 0.52 {
+                            theme.primary_foreground
+                        } else {
+                            theme.foreground
+                        };
+                        el.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .font_features(tabular_numerals())
+                                .text_size(if self.size == ComponentSize::Xl {
+                                    px(11.5)
+                                } else {
+                                    px(10.5)
+                                })
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(text_col)
+                                .child(pct_str),
+                        )
+                    }),
+            )
+            .when_some(self.description, |el, desc| {
+                el.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(theme.muted_foreground)
+                        .font_features(tabular_numerals())
+                        .child(desc),
+                )
+            })
+            .when(!legend_items.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(12.))
+                        .pt(px(2.))
+                        .children(legend_items.into_iter().map(|(col, lbl, frac)| {
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.))
+                                .text_size(px(11.5))
+                                .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(col))
+                                .child(div().text_color(theme.foreground).child(lbl))
+                                .child(
+                                    div()
+                                        .font_features(tabular_numerals())
+                                        .text_color(theme.muted_foreground)
+                                        .child(format_percentage(frac, self.precision)),
+                                )
+                        })),
+                )
+            });
 
         crate::Refineable::refine(root.style(), &self.style);
         root
@@ -1169,5 +1802,67 @@ impl RenderOnce for EmptyState {
 
         crate::Refineable::refine(el.style(), &self.style);
         el
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod tests {
+    use super::*;
+    use crate::components::init_components;
+    use crate::{Context, TestAppContext};
+
+    #[test]
+    fn format_percentage_clamps_and_formats_precision() {
+        assert_eq!(format_percentage(-0.2, 0), "0%");
+        assert_eq!(format_percentage(0.6432, 0), "64%");
+        assert_eq!(format_percentage(0.6432, 1), "64.3%");
+        assert_eq!(format_percentage(0.6432, 2), "64.32%");
+        assert_eq!(format_percentage(1.5, 2), "100.00%");
+    }
+
+    struct ProgressShowcase;
+
+    impl Render for ProgressShowcase {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .w(px(420.))
+                .child(
+                    progress_bar(42.5)
+                        .animated("pb-test-anim")
+                        .size(ComponentSize::Lg)
+                        .shimmer(true)
+                        .steps(10)
+                        .label("Animated")
+                        .value_text("425 / 1,000")
+                        .description("Active test")
+                        .show_percentage(true)
+                        .precision(1)
+                        .label_inside(true),
+                )
+                .child(
+                    progress_bar(0.0)
+                        .max(100.0)
+                        .size(ComponentSize::Md)
+                        .shimmer(true)
+                        .show_percentage(true)
+                        .show_legend(true)
+                        .segments([
+                            ProgressSegment::new(50.0).success().label("Done"),
+                            ProgressSegment::new(20.0).info().label("Skipped"),
+                            ProgressSegment::new(5.0).destructive().label("Failed"),
+                        ]),
+                )
+                .child(progress_bar(0.0).info().indeterminate(true))
+        }
+    }
+
+    #[gpui::test]
+    fn progress_bar_renders_all_modes_without_panic(cx: &mut TestAppContext) {
+        cx.update(|cx| init_components(cx));
+        let _ = cx.add_window_view(|_, _| ProgressShowcase);
+        cx.run_until_parked();
     }
 }

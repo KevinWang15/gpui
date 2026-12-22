@@ -192,13 +192,172 @@ pub fn render(app: &PlaygroundApp, cx: &mut Context<PlaygroundApp>) -> impl Into
                                     card_content()
                                         .child(slider(&app.demo_slider))
                                         .child(
-                                            progress_bar(app.synced_progress)
+                                            h_stack()
+                                                .spacing(px(12.))
+                                                .flex_wrap()
+                                                .child(
+                                                    toggle("pg-pb-shimmer", app.progress_shimmer)
+                                                        .size(ComponentSize::Xs)
+                                                        .label("Active shimmer")
+                                                        .on_change(cx.listener(|this, v, _, cx| {
+                                                            this.progress_shimmer = *v;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
+                                                    toggle("pg-pb-indet", app.progress_indeterminate)
+                                                        .size(ComponentSize::Xs)
+                                                        .label("Indeterminate")
+                                                        .on_change(cx.listener(|this, v, _, cx| {
+                                                            this.progress_indeterminate = *v;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
+                                                    toggle("pg-pb-inside", app.progress_label_inside)
+                                                        .size(ComponentSize::Xs)
+                                                        .label("Inside label")
+                                                        .on_change(cx.listener(|this, v, _, cx| {
+                                                            this.progress_label_inside = *v;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
+                                                    toggle("pg-pb-steps", app.progress_steps)
+                                                        .size(ComponentSize::Xs)
+                                                        .label("Notched steps")
+                                                        .on_change(cx.listener(|this, v, _, cx| {
+                                                            this.progress_steps = *v;
+                                                            cx.notify();
+                                                        })),
+                                                ),
+                                        )
+                                        .child(
+                                            h_stack().spacing(px(6.)).flex_wrap().children(
+                                                [
+                                                    (ProgressTone::Primary, "Primary"),
+                                                    (ProgressTone::Success, "Success"),
+                                                    (ProgressTone::Info, "Info"),
+                                                    (ProgressTone::Warning, "Warning"),
+                                                    (ProgressTone::Destructive, "Destructive"),
+                                                ]
+                                                .into_iter()
+                                                .enumerate()
+                                                .map(|(idx, (tone, lbl))| {
+                                                    let active = app.progress_tone == tone;
+                                                    let btn = button(("pg-pb-tone", idx))
+                                                        .size(ComponentSize::Xs)
+                                                        .label(lbl)
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.progress_tone = tone;
+                                                            cx.notify();
+                                                        }));
+                                                    if active { btn.primary() } else { btn.outline() }
+                                                }),
+                                            ),
+                                        )
+                                        .child({
+                                            let mut pb = progress_bar(app.synced_progress)
                                                 .animated("controls-synced-progress")
-                                                .label("Mirrored ProgressBar (spring animated)")
-                                                .show_percentage(true),
-                                        ),
+                                                .tone(app.progress_tone)
+                                                .size(if app.progress_label_inside {
+                                                    ComponentSize::Xl
+                                                } else {
+                                                    ComponentSize::Lg
+                                                })
+                                                .label("Mirrored ProgressBar (spring + GPU shimmer)")
+                                                .value_text(format!(
+                                                    "{:.0} / 100 units",
+                                                    app.synced_progress
+                                                ))
+                                                .description("Drag slider above or toggle shimmer, indeterminate, notched steps, and tones.")
+                                                .show_percentage(true)
+                                                .precision(1)
+                                                .label_inside(app.progress_label_inside)
+                                                .indeterminate(app.progress_indeterminate)
+                                                .shimmer(app.progress_shimmer);
+                                            if app.progress_steps {
+                                                pb = pb.steps(10);
+                                            }
+                                            pb
+                                        }),
                                 ),
                         ),
+                ),
+        )
+        // ProgressBar Modes Gallery
+        .child(
+            card()
+                .child(
+                    card_header().bordered().child(
+                        v_stack()
+                            .spacing(px(2.))
+                            .child(card_title("ProgressBar Variants (Stacked, Steps, Inside Label & Indeterminate)"))
+                            .child(card_description("Luminous gradient fills, top specular highlight, zero-relayout GPU shimmer, tabular precision, and multi-segment legends.")),
+                    ),
+                )
+                .child(
+                    card_content().child(
+                        grid(2)
+                            .gap(px(20.))
+                            .child(
+                                v_stack()
+                                    .spacing(px(14.))
+                                    .child(
+                                        progress_bar(0.0)
+                                            .size(ComponentSize::Lg)
+                                            .label("Multi-Segment Job Progress")
+                                            .value_text("14,820,000 / 20,000,000")
+                                            .description("182 batches/s · ETA 14m · Live concurrency: 80")
+                                            .shimmer(true)
+                                            .show_percentage(true)
+                                            .precision(2)
+                                            .show_legend(true)
+                                            .segments([
+                                                ProgressSegment::new(56.4).success().label("Done"),
+                                                ProgressSegment::new(15.2).info().label("Skipped"),
+                                                ProgressSegment::new(2.5).destructive().label("Failed"),
+                                            ]),
+                                    )
+                                    .child(
+                                        progress_bar(70.0)
+                                            .size(ComponentSize::Md)
+                                            .success()
+                                            .steps(10)
+                                            .label("Notched 10-Step Verification")
+                                            .show_percentage(true),
+                                    ),
+                            )
+                            .child(
+                                v_stack()
+                                    .spacing(px(14.))
+                                    .child(
+                                        progress_bar(app.synced_progress)
+                                            .animated("controls-inside-pb")
+                                            .size(ComponentSize::Xl)
+                                            .tone(app.progress_tone)
+                                            .shimmer(true)
+                                            .label("XL Pill With Centered Inside Label")
+                                            .label_inside(true)
+                                            .precision(1),
+                                    )
+                                    .child(
+                                        progress_bar(84.0)
+                                            .size(ComponentSize::Sm)
+                                            .warning()
+                                            .label("Storage Quota Warning")
+                                            .value_text("840 GB / 1 TB")
+                                            .show_percentage(true),
+                                    )
+                                    .child(
+                                        progress_bar(0.0)
+                                            .size(ComponentSize::Md)
+                                            .info()
+                                            .indeterminate(true)
+                                            .label("Indeterminate Planning Pass"),
+                                    ),
+                            ),
+                    ),
                 ),
         )
         // RadioGroup List vs Cards
