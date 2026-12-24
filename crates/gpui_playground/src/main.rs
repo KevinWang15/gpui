@@ -334,7 +334,7 @@ impl Render for PlaygroundApp {
                                                         .child("Commands"),
                                                 ),
                                         )
-                                        .child(badge("v0.3.3").color(BadgeColor::Gray)),
+                                        .child(badge("v0.3.4").color(BadgeColor::Gray)),
                                 )
                                 .child(comp_group)
                                 .child(assets_group),
