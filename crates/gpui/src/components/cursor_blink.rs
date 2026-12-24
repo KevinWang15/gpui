@@ -74,16 +74,6 @@ impl CursorBlink {
         self.active
     }
 
-    /// Returns `true` if [`Self::sync`] would transition the blink state.
-    ///
-    /// Useful for `RenderOnce` wrappers (like `FilterBar`) to avoid taking a
-    /// mutable entity lease on steady frames.
-    #[inline]
-    pub(crate) fn needs_sync(&self, active: bool, window: &Window) -> bool {
-        self.active != active
-            || (active && self.window_id != Some(window.window_handle().window_id()))
-    }
-
     /// Reconciles the running timer with whether the caret should be blinking
     /// in `window`.
     ///
@@ -529,24 +519,24 @@ mod tests {
         let filter = host.read_with(cx, |h, _| h.filter.clone());
         filter.update_in(cx, |f, window, cx| window.focus(&f.focus_handle(cx), cx));
         cx.run_until_parked();
-        assert!(filter.read_with(cx, |f, _| f.blink().is_active()));
+        assert!(filter.read_with(cx, |f, cx| f.blink(cx).is_active()));
         assert!(caret_painted(cx, 2.5));
 
         cx.background_executor.advance_clock(CURSOR_BLINK_INTERVAL);
         cx.run_until_parked();
-        assert!(!filter.read_with(cx, |f, _| f.blink().is_visible()));
+        assert!(!filter.read_with(cx, |f, cx| f.blink(cx).is_visible()));
         assert!(!caret_painted(cx, 2.5));
 
         // Typing wakes the caret back up solid.
         cx.simulate_keystrokes("s");
         cx.run_until_parked();
-        assert!(filter.read_with(cx, |f, _| f.blink().is_visible()));
+        assert!(filter.read_with(cx, |f, cx| f.blink(cx).is_visible()));
         assert!(caret_painted(cx, 2.5));
 
         // Blurring stops the blink timer and hides the caret.
         cx.update(|window, cx| window.blur(cx));
         cx.run_until_parked();
-        assert!(!filter.read_with(cx, |f, _| f.blink().is_active()));
+        assert!(!filter.read_with(cx, |f, cx| f.blink(cx).is_active()));
         assert!(!caret_painted(cx, 2.5));
     }
 }

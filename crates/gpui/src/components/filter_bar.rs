@@ -9,16 +9,18 @@ use smallvec::SmallVec;
 
 use crate::{
     Animation, AnimationExt, AnyElement, App, ClickEvent, Context, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, FontWeight, HighlightStyle, IntoElement, KeyDownEvent, ParentElement,
-    RenderOnce, ScrollStrategy, SharedString, StyleRefinement, Styled, StyledText,
-    UniformListScrollHandle, Window, anchored, deferred, div, ease_out_quint, prelude::*, px,
-    uniform_list,
+    FocusHandle, Focusable, FontWeight, HighlightStyle, IntoElement, KeyDownEvent, MouseButton,
+    ParentElement, RenderOnce, ScrollStrategy, SharedString, StyleRefinement, Styled, StyledText,
+    Subscription, UniformListScrollHandle, Window, anchored, deferred, div, ease_out_quint,
+    prelude::*, px, transparent_black, uniform_list,
 };
 use crate::icons::{Icon, IconSize, LucideIcon};
 
-use super::cursor_blink::{CursorBlink, is_mounted_and_focused};
+#[cfg(test)]
+use super::cursor_blink::CursorBlink;
 use super::feedback::Spinner;
-use super::theme::{ANIM_FAST, ActiveTheme, Theme, tabular_numerals};
+use super::input::{Input, InputEvent, InputState, input_actions};
+use super::theme::{ANIM_FAST, ActiveTheme, ComponentSize, Theme, tabular_numerals};
 use super::tooltip::Tooltip;
 
 /// Maximum logical width for a single-value chip segment before ellipsizing.
@@ -585,7 +587,12 @@ pub struct FilterBarState {
     /// cancelling (Escape or clicking outside) restores it cleanly without losing the filter.
     editing_original: Option<(usize, FilterClause)>,
     draft: FilterDraft,
+    /// Mirror of `input.value()` kept synchronously readable for `&self` facet queries.
     query: String,
+    /// Embedded single-line [`InputState`] providing native caret movement, selection,
+    /// clipboard, undo/redo, IME composition, and horizontal scrolling.
+    input: Entity<InputState>,
+    _input_subscription: Subscription,
     preview_tab: FilterPreviewTab,
     open: bool,
     highlighted: usize,
@@ -600,14 +607,13 @@ pub struct FilterBarState {
     cached_facets: RefCell<Option<CachedFacets>>,
     scroll_handle: UniformListScrollHandle,
     focus_handle: FocusHandle,
-    blink: CursorBlink,
 }
 
 impl EventEmitter<FilterBarEvent> for FilterBarState {}
 
 impl Focusable for FilterBarState {
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.input.read(cx).focus_handle(cx)
     }
 }
 
@@ -626,12 +632,44 @@ impl FilterBarState {
         facet_provider: impl Fn(&[FilterClause], &str, &str) -> Vec<FilterFacetOption> + 'static,
         cx: &mut Context<Self>,
     ) -> Self {
+        let input = cx.new(|cx| {
+            InputState::new(cx)
+                .placeholder("Filter by field, operator, value...")
+                .size(ComponentSize::Sm)
+                .content_px(px(0.))
+        });
+        let input_subscription = cx.subscribe(&input, |this, inp, event: &InputEvent, cx| {
+            match event {
+                InputEvent::Change(val) => {
+                    this.query = val.to_string();
+                    if this.query.trim().is_empty() {
+                        this.preview_tab = FilterPreviewTab::Matched;
+                    }
+                    this.open = true;
+                    this.highlighted = 0;
+                    this.invalidate_facet_cache();
+                    this.notify_facet_observer(cx);
+                    cx.notify();
+                }
+                InputEvent::Submit(_) => {
+                    if !inp.read(cx).has_marked_text() {
+                        this.commit_step(cx);
+                    }
+                }
+                InputEvent::Focus | InputEvent::Blur => {
+                    cx.notify();
+                }
+                InputEvent::CommittedChange(_) | InputEvent::AcceptSuggestion(_) => {}
+            }
+        });
         Self {
             fields,
             clauses: Vec::new(),
             editing_original: None,
             draft: FilterDraft::Field,
             query: String::new(),
+            input,
+            _input_subscription: input_subscription,
             preview_tab: FilterPreviewTab::Matched,
             open: false,
             highlighted: 0,
@@ -645,14 +683,37 @@ impl FilterBarState {
             value_label: None,
             cached_facets: RefCell::new(None),
             scroll_handle: UniformListScrollHandle::new(),
-            focus_handle: cx.focus_handle().tab_stop(true),
-            blink: CursorBlink::new(),
+            focus_handle: cx.focus_handle(),
         }
     }
 
+    /// Returns the embedded [`InputState`] entity backing the inline text field.
+    pub fn input(&self) -> &Entity<InputState> {
+        &self.input
+    }
+
     #[cfg(test)]
-    pub(crate) fn blink(&self) -> &CursorBlink {
-        &self.blink
+    pub(crate) fn blink<'a>(&self, cx: &'a App) -> &'a CursorBlink {
+        self.input.read(cx).blink()
+    }
+
+    fn set_query(&mut self, value: String, cx: &mut Context<Self>) {
+        self.query = value.clone();
+        self.input
+            .update(cx, |inp, cx| inp.set_value_silent(value, cx));
+    }
+
+    fn clear_query(&mut self, cx: &mut Context<Self>) {
+        if !self.query.is_empty() || !self.input.read(cx).value().is_empty() {
+            self.set_query(String::new(), cx);
+        }
+    }
+
+    fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let fh = self.input.read(cx).focus_handle(cx);
+        if !fh.is_focused(window) {
+            window.focus(&fh, cx);
+        }
     }
 
     /// Sets the placeholder text shown when no filters are active.
@@ -732,7 +793,6 @@ impl FilterBarState {
             self.highlighted = 0;
             self.invalidate_facet_cache();
             self.notify_facet_observer(cx);
-            self.blink.reset(cx);
             cx.notify();
         }
     }
@@ -768,14 +828,13 @@ impl FilterBarState {
                 operator,
             }
         };
-        self.query = initial_query.into();
+        self.set_query(initial_query.into(), cx);
         self.preview_tab = FilterPreviewTab::Matched;
         self.highlighted = 0;
         self.open = true;
         self.invalidate_facet_cache();
         self.notify_facet_observer(cx);
-        self.blink.reset(cx);
-        window.focus(&self.focus_handle, cx);
+        self.focus_input(window, cx);
         cx.notify();
     }
 
@@ -973,13 +1032,12 @@ impl FilterBarState {
         self.clauses.clear();
         self.editing_original = None;
         self.draft = FilterDraft::Field;
-        self.query.clear();
+        self.clear_query(cx);
         self.preview_tab = FilterPreviewTab::Matched;
         self.highlighted = 0;
         self.open = false;
         self.last_notified_request = None;
         self.invalidate_facet_cache();
-        self.blink.reset(cx);
         if changed {
             cx.emit(FilterBarEvent::Change(self.clauses.clone()));
         }
@@ -997,21 +1055,25 @@ impl FilterBarState {
         }
     }
 
-    fn open_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_menu_preserving_caret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_open = self.open;
         self.open = true;
-        self.highlighted = 0;
-        self.invalidate_facet_cache();
-        self.notify_facet_observer(cx);
-        self.blink.reset(cx);
-        window.focus(&self.focus_handle, cx);
-        cx.notify();
+        if !was_open {
+            self.highlighted = 0;
+            self.invalidate_facet_cache();
+            self.notify_facet_observer(cx);
+        }
+        self.focus_input(window, cx);
+        if !was_open {
+            cx.notify();
+        }
     }
 
     fn close_menu(&mut self, cx: &mut Context<Self>) {
         let restored = self.restore_editing_original();
         if restored {
             self.draft = FilterDraft::Field;
-            self.query.clear();
+            self.clear_query(cx);
             self.preview_tab = FilterPreviewTab::Matched;
             self.highlighted = 0;
         }
@@ -1034,14 +1096,13 @@ impl FilterBarState {
             field_label: clause.field_label.clone(),
         };
         self.editing_original = Some((index, clause));
-        self.query.clear();
+        self.clear_query(cx);
         self.preview_tab = FilterPreviewTab::Matched;
         self.highlighted = 0;
         self.open = true;
         self.invalidate_facet_cache();
         self.notify_facet_observer(cx);
-        self.blink.reset(cx);
-        window.focus(&self.focus_handle, cx);
+        self.focus_input(window, cx);
         cx.notify();
     }
 
@@ -1075,14 +1136,13 @@ impl FilterBarState {
             }
         };
         self.editing_original = Some((index, clause));
-        self.query = initial_query;
+        self.set_query(initial_query, cx);
         self.preview_tab = FilterPreviewTab::Matched;
         self.highlighted = 0;
         self.open = true;
         self.invalidate_facet_cache();
         self.notify_facet_observer(cx);
-        self.blink.reset(cx);
-        window.focus(&self.focus_handle, cx);
+        self.focus_input(window, cx);
         cx.notify();
     }
 
@@ -1169,7 +1229,7 @@ impl FilterBarState {
     }
 
     fn choose_field(&mut self, field: &FilterFieldDef, cx: &mut Context<Self>) {
-        self.query.clear();
+        self.clear_query(cx);
         self.preview_tab = FilterPreviewTab::Matched;
         self.highlighted = 0;
         self.invalidate_facet_cache();
@@ -1197,7 +1257,6 @@ impl FilterBarState {
         }
         self.open = true;
         self.notify_facet_observer(cx);
-        self.blink.reset(cx);
         cx.notify();
     }
 
@@ -1225,7 +1284,7 @@ impl FilterBarState {
         } else {
             String::new()
         };
-        self.query = initial_pattern_query;
+        self.set_query(initial_pattern_query, cx);
         self.preview_tab = FilterPreviewTab::Matched;
         self.highlighted = 0;
         self.invalidate_facet_cache();
@@ -1245,7 +1304,6 @@ impl FilterBarState {
         };
         self.open = true;
         self.notify_facet_observer(cx);
-        self.blink.reset(cx);
         cx.notify();
     }
 
@@ -1299,12 +1357,11 @@ impl FilterBarState {
         };
         let changed = self.insert_or_replace_clause(new_clause);
         self.draft = FilterDraft::Field;
-        self.query.clear();
+        self.clear_query(cx);
         self.preview_tab = FilterPreviewTab::Matched;
         self.highlighted = 0;
         self.last_notified_request = None;
         self.invalidate_facet_cache();
-        self.blink.reset(cx);
         if changed {
             cx.emit(FilterBarEvent::Change(self.clauses.clone()));
         }
@@ -1319,7 +1376,6 @@ impl FilterBarState {
                 pending.push(value);
             }
             self.invalidate_facet_cache();
-            self.blink.reset(cx);
             cx.notify();
         }
     }
@@ -1335,7 +1391,6 @@ impl FilterBarState {
             }
             if added {
                 self.invalidate_facet_cache();
-                self.blink.reset(cx);
                 cx.notify();
             }
         }
@@ -1347,7 +1402,6 @@ impl FilterBarState {
         {
             pending.clear();
             self.invalidate_facet_cache();
-            self.blink.reset(cx);
             cx.notify();
         }
     }
@@ -1391,29 +1445,21 @@ impl FilterBarState {
         };
         let changed = self.insert_or_replace_clause(new_clause);
         self.draft = FilterDraft::Field;
-        self.query.clear();
+        self.clear_query(cx);
         self.preview_tab = FilterPreviewTab::Matched;
         self.highlighted = 0;
         self.last_notified_request = None;
         self.invalidate_facet_cache();
-        self.blink.reset(cx);
         if changed {
             cx.emit(FilterBarEvent::Change(self.clauses.clone()));
         }
         cx.notify();
     }
 
+    /// Steps back through pending multi-values, draft stages, or committed chips when Backspace
+    /// is pressed on an empty inline input.
     fn step_back(&mut self, cx: &mut Context<Self>) {
-        let woke = self.blink.reset(cx);
         if !self.query.is_empty() {
-            self.query.pop();
-            if self.query.trim().is_empty() {
-                self.preview_tab = FilterPreviewTab::Matched;
-            }
-            self.highlighted = 0;
-            self.invalidate_facet_cache();
-            self.notify_facet_observer(cx);
-            cx.notify();
             return;
         }
         match &mut self.draft {
@@ -1467,8 +1513,6 @@ impl FilterBarState {
                     self.invalidate_facet_cache();
                     cx.emit(FilterBarEvent::Change(self.clauses.clone()));
                     cx.notify();
-                } else if woke {
-                    cx.notify();
                 }
             }
         }
@@ -1521,92 +1565,83 @@ impl FilterBarState {
         }
     }
 
-    fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    /// Intercepts FilterBar-level navigation and completion keys while letting the embedded
+    /// [`InputState`] handle all native text editing (caret movement, selection, clipboard,
+    /// undo/redo, and IME composition).
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.input.read(cx).has_marked_text() {
+            return;
+        }
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
-        let primary_mod = mods.control || mods.platform;
+        if mods.control || mods.alt || mods.platform || mods.function {
+            return;
+        }
         if key == "tab" {
-            self.handle_tab(event, cx);
+            self.handle_tab(event, window, cx);
             return;
         }
-        if primary_mod && key.eq_ignore_ascii_case("v") && !mods.alt {
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
-                if !cleaned.is_empty() {
-                    self.open = true;
-                    self.query.push_str(&cleaned);
-                    self.highlighted = 0;
-                    self.invalidate_facet_cache();
-                    self.notify_facet_observer(cx);
-                    self.blink.reset(cx);
-                    cx.notify();
-                }
-            }
-            return;
-        }
-        if primary_mod && key == "backspace" && !self.query.is_empty() {
-            self.query.clear();
-            self.preview_tab = FilterPreviewTab::Matched;
-            self.highlighted = 0;
-            self.invalidate_facet_cache();
-            self.notify_facet_observer(cx);
-            self.blink.reset(cx);
-            cx.notify();
+        if mods.shift {
             return;
         }
         match key {
-            "escape" => {
+            "escape" if self.open || !matches!(self.draft, FilterDraft::Field) || !self.query.is_empty() => {
                 self.restore_editing_original();
                 self.open = false;
                 self.draft = FilterDraft::Field;
-                self.query.clear();
+                self.clear_query(cx);
                 self.preview_tab = FilterPreviewTab::Matched;
                 self.highlighted = 0;
                 self.last_notified_request = None;
                 self.invalidate_facet_cache();
-                self.blink.reset(cx);
+                window.prevent_default();
+                cx.stop_propagation();
                 cx.notify();
             }
             "down" => {
                 self.open = true;
                 self.move_highlight(1);
-                self.blink.reset(cx);
+                window.prevent_default();
+                cx.stop_propagation();
                 cx.notify();
             }
             "up" => {
                 self.open = true;
                 self.move_highlight(-1);
-                self.blink.reset(cx);
+                window.prevent_default();
+                cx.stop_propagation();
                 cx.notify();
             }
-            "backspace" => self.step_back(cx),
-            "space" if self.query.is_empty() && matches!(self.draft, FilterDraft::MultiValue { .. }) => {
+            "space"
+                if self.query.is_empty()
+                    && matches!(self.draft, FilterDraft::MultiValue { .. }) =>
+            {
                 let response = self.matching_facet_response();
                 if let Some(idx) = active_facet_index(&response.options, self.highlighted)
                     && let Some(opt) = response.options.get(idx)
                 {
                     self.toggle_multi_value(opt.value.clone(), cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
                 }
             }
-            "enter" => self.commit_step(cx),
-            _ => {
-                if !mods.control
-                    && !mods.platform
-                    && let Some(ch) = &event.keystroke.key_char
-                    && !ch.chars().any(|c| c.is_control())
-                {
-                    self.open = true;
-                    self.query.push_str(ch);
-                    if self.query.trim().is_empty() {
-                        self.preview_tab = FilterPreviewTab::Matched;
-                    }
-                    self.highlighted = 0;
-                    self.invalidate_facet_cache();
-                    self.notify_facet_observer(cx);
-                    self.blink.reset(cx);
-                    cx.notify();
-                }
+            // Fallbacks when `bind_input_keys` has not been registered.
+            "backspace" if self.query.is_empty() => {
+                self.step_back(cx);
+                window.prevent_default();
+                cx.stop_propagation();
             }
+            "enter" => {
+                self.commit_step(cx);
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+            _ => {}
         }
     }
 
@@ -1661,7 +1696,7 @@ impl FilterBarState {
     /// can finish the clause, as Tab completion does in a shell. A Tab with
     /// nothing typed and no draft just moves on, so tabbing through the bar
     /// doesn't pick a field.
-    fn handle_tab(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn handle_tab(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let mods = event.keystroke.modifiers;
         let writing = self.draft_step() > 0 || !self.query.is_empty();
         if mods.shift || !writing {
@@ -1671,6 +1706,7 @@ impl FilterBarState {
         let before = self.draft_step();
         self.commit_step(cx);
         if self.draft_step() > before {
+            window.prevent_default();
             cx.stop_propagation();
         } else {
             self.close_menu(cx);
@@ -1885,6 +1921,7 @@ impl FilterBar {
             .cursor_pointer()
             .when(is_regex, |el| el.bg(theme.primary_soft.opacity(0.55)))
             .hover(move |s| s.bg(hover_bg))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(move |_: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 state_val.update(cx, |s, cx| s.edit_clause_value(idx, window, cx));
@@ -1999,6 +2036,7 @@ impl FilterBar {
                     })
                     .when(!is_regex, |el| el.text_color(theme.muted_foreground))
                     .hover(move |s| s.bg(hover_bg))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_: &ClickEvent, window, cx| {
                         cx.stop_propagation();
                         state_op.update(cx, |s, cx| s.edit_clause_operator(idx, window, cx));
@@ -2020,6 +2058,7 @@ impl FilterBar {
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover_bg))
                     .tooltip(|window, cx| Tooltip::text("Remove filter", window, cx))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(move |_: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         state_rm.update(cx, |s, cx| s.remove_clause(idx, cx));
@@ -2174,98 +2213,25 @@ impl FilterBar {
     }
 
     fn render_inline_input(
-        query: String,
-        focused: bool,
-        cursor_visible: bool,
-        has_content: bool,
+        input: &Entity<InputState>,
         effective_operator: Option<FilterOperator>,
-        value_placeholder: Option<SharedString>,
-        placeholder: SharedString,
         theme: &Theme,
     ) -> impl IntoElement {
         let is_regex = effective_operator == Some(FilterOperator::Regex);
         let mono = is_regex.then(|| theme.mono_font_family.clone()).flatten();
-        let active_placeholder: Option<SharedString> = if !has_content {
-            Some(placeholder)
-        } else if let Some(custom) = value_placeholder {
-            (!custom.is_empty()).then_some(custom)
-        } else if effective_operator == Some(FilterOperator::Regex) {
-            Some("Type a regex pattern…".into())
-        } else if effective_operator == Some(FilterOperator::Contains) {
-            Some("Type text to match…".into())
-        } else {
-            None
-        };
-
-        if !query.is_empty() {
-            div()
-                .min_w_0()
-                .max_w_full()
-                .min_h(px(24.))
-                .flex()
-                .items_center()
-                .overflow_hidden()
-                .text_size(px(13.))
-                .text_color(theme.foreground)
-                .when_some(mono, |el, f| el.font_family(f))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .whitespace_nowrap()
-                        .child(query),
-                )
-                .when(focused, |el| {
-                    el.child(
-                        div()
-                            .flex_shrink_0()
-                            .w(px(1.5))
-                            .h(px(15.))
-                            .ml(px(1.))
-                            .when(cursor_visible, |el| el.bg(theme.caret_color())),
-                    )
-                })
-        } else if focused {
-            div()
-                .min_w_0()
-                .max_w_full()
-                .min_h(px(24.))
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .overflow_hidden()
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .w(px(1.5))
-                        .h(px(15.))
-                        .when(cursor_visible, |el| el.bg(theme.caret_color())),
-                )
-                .when_some(active_placeholder, |el, ph| {
-                    el.child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .whitespace_nowrap()
-                            .text_size(px(13.))
-                            .text_color(theme.placeholder)
-                            .child(ph),
-                    )
-                })
-        } else if let Some(ph) = active_placeholder {
-            div()
-                .min_w_0()
-                .max_w_full()
-                .min_h(px(24.))
-                .flex()
-                .items_center()
-                .overflow_hidden()
-                .text_size(px(13.))
-                .text_color(theme.placeholder)
-                .child(div().min_w_0().truncate().whitespace_nowrap().child(ph))
-        } else {
-            div().w(px(4.)).h(px(24.))
-        }
+        div()
+            .flex_1()
+            .min_w(px(120.))
+            .max_w_full()
+            .child(
+                Input::new(input)
+                    .border_0()
+                    .border_color(transparent_black())
+                    .shadow_none()
+                    .bg(transparent_black())
+                    .h(px(24.))
+                    .when_some(mono, |el, f| el.font_family(f)),
+            )
     }
 
     fn render_empty_notice(message: Option<&SharedString>, theme: &Theme) -> impl IntoElement {
@@ -3120,7 +3086,7 @@ impl RenderOnce for FilterBar {
             effective_operator,
             via_slash_regex,
             preview_tab,
-            query,
+            input,
             open,
             highlighted,
             placeholder,
@@ -3132,8 +3098,6 @@ impl RenderOnce for FilterBar {
             field_options,
             operator_options,
             facet_response,
-            needs_blink_sync,
-            cursor_visible,
         ) = {
             let snap = self.state.read(cx);
             let clauses = snap.clauses.clone();
@@ -3143,17 +3107,18 @@ impl RenderOnce for FilterBar {
                 .map(|(_, op, _, slash, _)| (Some(op), slash))
                 .unwrap_or((None, false));
             let preview_tab = snap.preview_tab;
-            let query = snap.query.clone();
+            let input = snap.input.clone();
             let open = snap.open;
             let highlighted = snap.highlighted;
             let placeholder = snap.placeholder.clone();
             let value_label = snap.value_label.clone();
             let focus_handle = snap.focus_handle.clone();
             let scroll_handle = snap.scroll_handle.clone();
-            let focused = focus_handle.is_focused(window);
+            let input_focused = input.read(cx).focus_handle(cx).is_focused(window);
+            let focused = focus_handle.is_focused(window) || input_focused;
             let has_content = !clauses.is_empty()
                 || !matches!(draft, FilterDraft::Field)
-                || !query.is_empty();
+                || !snap.query.is_empty();
 
             // Snapshot popover suggestions up front so we don't re-borrow `state`.
             let field_options = if open && matches!(draft, FilterDraft::Field) {
@@ -3178,16 +3143,13 @@ impl RenderOnce for FilterBar {
             } else {
                 Rc::new(FilterFacetResponse::default())
             };
-            let should_blink = focused && window.is_window_active() && !cx.reduce_motion();
-            let needs_blink_sync = snap.blink.needs_sync(should_blink, window);
-            let cursor_visible = window.is_window_active() && snap.blink.is_visible();
             (
                 clauses,
                 draft,
                 effective_operator,
                 via_slash_regex,
                 preview_tab,
-                query,
+                input,
                 open,
                 highlighted,
                 placeholder,
@@ -3199,29 +3161,24 @@ impl RenderOnce for FilterBar {
                 field_options,
                 operator_options,
                 facet_response,
-                needs_blink_sync,
-                cursor_visible,
             )
         };
 
-        let cursor_visible = if needs_blink_sync {
-            let should_blink = focused && window.is_window_active() && !cx.reduce_motion();
-            self.state.update(cx, |s, cx| {
-                s.blink.sync(
-                    should_blink,
-                    window,
-                    cx,
-                    |this| &mut this.blink,
-                    |this, window, _cx| {
-                        is_mounted_and_focused(&this.focus_handle, window)
-                            && window.is_window_active()
-                    },
-                );
-                window.is_window_active() && s.blink.is_visible()
-            })
+        // Synchronize the active contextual placeholder onto the embedded `InputState` silently.
+        let active_placeholder: SharedString = if !has_content {
+            placeholder
+        } else if let Some(custom) = facet_response.placeholder.as_ref() {
+            custom.clone()
+        } else if effective_operator == Some(FilterOperator::Regex) {
+            "Type a regex pattern…".into()
+        } else if effective_operator == Some(FilterOperator::Contains) {
+            "Type text to match…".into()
         } else {
-            cursor_visible
+            SharedString::default()
         };
+        if *input.read(cx).placeholder_text() != active_placeholder {
+            input.update(cx, |inp, _| inp.set_placeholder_silent(active_placeholder));
+        }
 
         let hover_bg = theme.surface_hover;
         let has_error = open && facet_response.error.is_some();
@@ -3258,30 +3215,27 @@ impl RenderOnce for FilterBar {
         ) {
             tokens_row = tokens_row.child(draft_chip);
         }
-        tokens_row = tokens_row.child(Self::render_inline_input(
-            query,
-            focused,
-            cursor_visible,
-            has_content,
-            effective_operator,
-            facet_response.placeholder.clone(),
-            placeholder,
-            &theme,
-        ));
+        tokens_row = tokens_row.child(Self::render_inline_input(&input, effective_operator, &theme));
 
         let mut bar = div()
             .id("bar")
-            .track_focus(&focus_handle)
-            .on_key_down({
+            .track_focus(&focus_handle.tab_stop(false))
+            .on_action({
                 let state = self.state.clone();
-                move |event: &KeyDownEvent, _, cx| {
-                    state.update(cx, |s, cx| s.handle_key_down(event, cx));
+                move |_: &input_actions::Backspace, _, cx| {
+                    state.update(cx, |s, cx| s.step_back(cx));
                 }
             })
-            .on_click({
+            .capture_key_down({
                 let state = self.state.clone();
-                move |_: &ClickEvent, window, cx| {
-                    state.update(cx, |s, cx| s.open_menu(window, cx));
+                move |event: &KeyDownEvent, window, cx| {
+                    state.update(cx, |s, cx| s.handle_key_down(event, window, cx));
+                }
+            })
+            .on_mouse_down(MouseButton::Left, {
+                let state = self.state.clone();
+                move |_, window, cx| {
+                    state.update(cx, |s, cx| s.open_menu_preserving_caret(window, cx));
                 }
             })
             .w_full()
@@ -3324,6 +3278,7 @@ impl RenderOnce for FilterBar {
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover_bg))
                         .tooltip(|window, cx| Tooltip::text("Clear all filters", window, cx))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(move |_: &ClickEvent, _, cx| {
                             cx.stop_propagation();
                             state.update(cx, |s, cx| s.clear_all(cx));
@@ -3814,5 +3769,78 @@ mod tests {
             })
             .unwrap();
         cx.run_until_parked();
+    }
+
+    #[crate::test]
+    fn embedded_input_supports_caret_navigation_selection_undo_and_empty_backspace(
+        cx: &mut TestAppContext,
+    ) {
+        cx.update(crate::components::init_components);
+        struct Host {
+            filter: Entity<FilterBarState>,
+        }
+        impl crate::Render for Host {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().w(px(620.)).child(filter_bar("fb-edit", &self.filter))
+            }
+        }
+        let (host, cx) = cx.add_window_view(|_, cx| {
+            let filter = cx.new(|cx| {
+                FilterBarState::new(
+                    vec![FilterFieldDef::new("model", "Model").operators([
+                        FilterOperator::Eq,
+                        FilterOperator::Regex,
+                    ])],
+                    |_, _, _| Vec::new(),
+                    cx,
+                )
+            });
+            Host { filter }
+        });
+        let filter = host.read_with(cx, |h, _| h.filter.clone());
+
+        // 1. Open regex value with "claude|neon", move caret left 5 chars, insert "|opus".
+        filter.update_in(cx, |s, window, cx| {
+            s.open_field_value("model", FilterOperator::Regex, "claude|neon", window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("left left left left left");
+        cx.simulate_keystrokes("|opus");
+        cx.run_until_parked();
+        assert_eq!(filter.read_with(cx, |s, _| s.query.clone()), "claude|opus|neon");
+        assert_eq!(
+            filter.read_with(cx, |s, cx| s.input().read(cx).value().to_string()),
+            "claude|opus|neon"
+        );
+
+        // 2. Home + Backspace at offset 0 of non-empty text must NOT pop the draft chip.
+        cx.simulate_keystrokes("home backspace");
+        cx.run_until_parked();
+        assert_eq!(filter.read_with(cx, |s, _| s.query.clone()), "claude|opus|neon");
+        assert_eq!(filter.read_with(cx, |s, _| s.draft_step()), 2);
+
+        // 3. Shift+Right selection replacement + Undo.
+        cx.simulate_keystrokes("shift-right shift-right shift-right shift-right shift-right shift-right");
+        cx.simulate_keystrokes("gemini");
+        cx.run_until_parked();
+        assert_eq!(filter.read_with(cx, |s, _| s.query.clone()), "gemini|opus|neon");
+        cx.simulate_keystrokes("ctrl-z");
+        cx.run_until_parked();
+        assert_eq!(filter.read_with(cx, |s, _| s.query.clone()), "claude|opus|neon");
+
+        // 4. Select all + Backspace clears text while staying at value step; next Backspace on
+        //    empty input steps back from SingleValue -> Operator -> Field.
+        cx.simulate_keystrokes("ctrl-a backspace");
+        cx.run_until_parked();
+        assert_eq!(filter.read_with(cx, |s, _| s.query.clone()), "");
+        assert_eq!(filter.read_with(cx, |s, _| s.draft_step()), 2);
+
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        assert_eq!(filter.read_with(cx, |s, _| s.draft_step()), 1);
+
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        assert_eq!(filter.read_with(cx, |s, _| s.draft_step()), 0);
     }
 }

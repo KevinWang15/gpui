@@ -1026,7 +1026,9 @@ impl InputState {
         if self.selected_range.is_empty() {
             let prev = self.previous_boundary(self.cursor_offset());
             if prev == self.cursor_offset() {
-                if self.blink.reset(cx) {
+                if self.content.is_empty() && self.marked_range.is_none() {
+                    cx.propagate();
+                } else if self.blink.reset(cx) {
                     cx.notify();
                 }
                 return;
