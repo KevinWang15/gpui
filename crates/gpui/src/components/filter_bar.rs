@@ -38,8 +38,8 @@ const PILL_TOOLTIP_MIN_CHARS: usize = 26;
 /// Maximum values listed individually inside a chip hover tooltip before summarizing `+N more`.
 const TOOLTIP_MAX_LISTED_VALUES: usize = 10;
 
-/// Detects slash-delimited regex input typed into a standard filter field, e.g. `/claude.*4/`
-/// or `/neon|opus/i`, without mistaking slash-separated values like `google/gemini-4-neon`.
+/// Detects slash-delimited regex input typed into a standard filter field, e.g. `/prod.*east/`
+/// or `/foo|bar/i`, without mistaking slash-separated values like `us-east/prod-1`.
 pub fn parse_slash_regex(input: &str) -> Option<&str> {
     let trimmed = input.trim();
     let rest = trimmed.strip_prefix('/')?;
@@ -166,7 +166,7 @@ impl FilterOperator {
             Self::OneOf => "any of several values",
             Self::NotOneOf => "none of several values",
             Self::Contains => "matches text terms",
-            Self::Regex => "matches regex (RE2)",
+            Self::Regex => "matches regex",
         }
     }
 
@@ -274,7 +274,7 @@ pub struct FilterFacetOption {
     /// Optional UTF-8 byte ranges in `label` to highlight (e.g. fuzzy or regex match spans).
     pub highlights: Vec<Range<usize>>,
     /// When set alongside `code_pill`, renders a clean action row: `<prefix> <code-pill>`
-    /// (e.g. `Match values containing [neon]`, `Match regex [/.*claude.*/]`, `Use [neon]`).
+    /// (e.g. `Match values containing [prod]`, `Match regex [/foo|bar/]`, `Use [prod]`).
     pub action_prefix: Option<SharedString>,
     /// Monospace rounded pill shown next to `action_prefix` (ellipsizes internally on long input).
     pub code_pill: Option<SharedString>,
@@ -410,7 +410,10 @@ pub struct FilterFacetRequest {
 pub struct FilterFacetResponse {
     /// Ordered popover rows (action pills and/or facet values).
     pub options: Vec<FilterFacetOption>,
-    /// Inline validation error (e.g. invalid RE2 regex). When `Some`, Enter is blocked and the
+    /// Optional inline input placeholder shown for the active draft operator/field when the
+    /// input query is empty (overrides the neutral default placeholder).
+    pub placeholder: Option<SharedString>,
+    /// Inline validation error (e.g. invalid regex syntax). When `Some`, Enter is blocked and the
     /// error is rendered inside the popover.
     pub error: Option<SharedString>,
     /// Optional `Matched (N)` / `Unmatched (M)` preview header tab metadata.
@@ -587,6 +590,7 @@ pub struct FilterBarState {
     open: bool,
     highlighted: usize,
     unique_fields: bool,
+    slash_regex_shortcut: bool,
     placeholder: SharedString,
     facet_provider: FacetProvider,
     facet_query_provider: Option<FacetQueryProvider>,
@@ -632,6 +636,7 @@ impl FilterBarState {
             open: false,
             highlighted: 0,
             unique_fields: false,
+            slash_regex_shortcut: false,
             placeholder: "Filter by field, operator, value...".into(),
             facet_provider: Rc::new(facet_provider),
             facet_query_provider: None,
@@ -660,6 +665,15 @@ impl FilterBarState {
     /// field replaces its existing clause in place.
     pub fn unique_fields(mut self, unique: bool) -> Self {
         self.unique_fields = unique;
+        self
+    }
+
+    /// Enables typing `/pattern/` in a non-pattern operator (such as `=` or an empty `is one of`)
+    /// to switch into [`FilterOperator::Regex`] preview when the active field allows
+    /// [`FilterOperator::Regex`]. Disabled by default so literal slash-delimited values (such as
+    /// file paths) are never unexpectedly treated as regular expressions.
+    pub fn slash_regex_shortcut(mut self, enabled: bool) -> Self {
+        self.slash_regex_shortcut = enabled;
         self
     }
 
@@ -796,7 +810,8 @@ impl FilterBarState {
             FilterDraft::SingleValue {
                 field, operator, ..
             } => {
-                if !operator.is_pattern()
+                if self.slash_regex_shortcut
+                    && !operator.is_pattern()
                     && self.field_allows_regex(field.as_ref())
                     && let Some(body) = parse_slash_regex(&self.query)
                 {
@@ -810,7 +825,8 @@ impl FilterBarState {
                 pending,
                 ..
             } => {
-                if pending.is_empty()
+                if self.slash_regex_shortcut
+                    && pending.is_empty()
                     && self.field_allows_regex(field.as_ref())
                     && let Some(body) = parse_slash_regex(&self.query)
                 {
@@ -2163,6 +2179,7 @@ impl FilterBar {
         cursor_visible: bool,
         has_content: bool,
         effective_operator: Option<FilterOperator>,
+        value_placeholder: Option<SharedString>,
         placeholder: SharedString,
         theme: &Theme,
     ) -> impl IntoElement {
@@ -2170,10 +2187,12 @@ impl FilterBar {
         let mono = is_regex.then(|| theme.mono_font_family.clone()).flatten();
         let active_placeholder: Option<SharedString> = if !has_content {
             Some(placeholder)
+        } else if let Some(custom) = value_placeholder {
+            (!custom.is_empty()).then_some(custom)
         } else if effective_operator == Some(FilterOperator::Regex) {
-            Some("e.g. claude.*(sonnet|opus) or neon|gpt-5".into())
+            Some("Type a regex pattern…".into())
         } else if effective_operator == Some(FilterOperator::Contains) {
-            Some("e.g. neon or claude sonnet".into())
+            Some("Type text to match…".into())
         } else {
             None
         };
@@ -3245,6 +3264,7 @@ impl RenderOnce for FilterBar {
             cursor_visible,
             has_content,
             effective_operator,
+            facet_response.placeholder.clone(),
             placeholder,
             &theme,
         ));
@@ -3629,6 +3649,7 @@ mod tests {
                     cx,
                 )
                 .unique_fields(true)
+                .slash_regex_shortcut(true)
                 .facet_query_provider(|req| {
                     let models = ["gemini-4-neon", "google/gemini-4-neon", "claude-opus-5.5"];
                     if req.operator == FilterOperator::Regex {
@@ -3757,6 +3778,38 @@ mod tests {
                     assert_eq!(s.clauses().len(), 1);
                     assert_eq!(s.clauses()[0].operator, FilterOperator::Contains);
                     assert_eq!(s.clauses()[0].values.as_slice(), &[SharedString::from("opus")]);
+                });
+            })
+            .unwrap();
+        // 4. By default (slash_regex_shortcut = false), typing `/foo/` in `=` stays literal Eq.
+        let default_window = cx.open_window(size(px(520.), px(320.)), move |_, cx| {
+            struct Host(Entity<FilterBarState>);
+            impl crate::Render for Host {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    div().w(px(460.)).child(filter_bar("fb-default-no-slash", &self.0))
+                }
+            }
+            let filter = cx.new(|cx| {
+                FilterBarState::new(
+                    vec![FilterFieldDef::new("path", "Path").operators([
+                        FilterOperator::Eq,
+                        FilterOperator::Regex,
+                    ])],
+                    |_, _, _| vec![FilterFacetOption::new("/usr/local/", Some(4))],
+                    cx,
+                )
+            });
+            Host(filter)
+        });
+        cx.run_until_parked();
+        default_window
+            .update(cx, |host, window, cx| {
+                host.0.update(cx, |s, cx| {
+                    s.open_field_value("path", FilterOperator::Eq, "/usr/local/", window, cx);
+                    assert_eq!(
+                        s.effective_value_context().map(|(_, op, q, slash, _)| (op, q.to_owned(), slash)),
+                        Some((FilterOperator::Eq, "/usr/local/".into(), false))
+                    );
                 });
             })
             .unwrap();
