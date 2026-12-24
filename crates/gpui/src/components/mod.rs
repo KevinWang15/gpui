@@ -182,8 +182,10 @@ pub use file_dropzone::{
     format_byte_size,
 };
 pub use filter_bar::{
-    FacetProvider, FilterBar, FilterBarEvent, FilterBarState, FilterClause, FilterFacetOption,
-    FilterFieldDef, FilterOperator, ValueLabelFormatter, filter_bar,
+    FacetProvider, FacetQueryProvider, FilterBar, FilterBarEvent, FilterBarState, FilterClause,
+    FilterFacetOption, FilterFacetQuery, FilterFacetRequest, FilterFacetResponse,
+    FilterFieldDef, FilterHintSegment, FilterOperator, FilterPreviewSummary, FilterPreviewTab,
+    ValueLabelFormatter, filter_bar, parse_slash_regex,
 };
 pub use floating_window::{
     FloatingWindow, FloatingWindowAnchor, FloatingWindowEdge, FloatingWindowEvent,

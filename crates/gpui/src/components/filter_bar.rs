@@ -2,19 +2,22 @@
 //! facet popovers with live counts, and full keyboard grammar.
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 
 use smallvec::SmallVec;
 
 use crate::{
     Animation, AnimationExt, AnyElement, App, ClickEvent, Context, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, FontWeight, IntoElement, KeyDownEvent, ParentElement, RenderOnce,
-    ScrollStrategy, SharedString, StyleRefinement, Styled, UniformListScrollHandle, Window,
-    anchored, deferred, div, ease_out_quint, prelude::*, px, uniform_list,
+    FocusHandle, Focusable, FontWeight, HighlightStyle, IntoElement, KeyDownEvent, ParentElement,
+    RenderOnce, ScrollStrategy, SharedString, StyleRefinement, Styled, StyledText,
+    UniformListScrollHandle, Window, anchored, deferred, div, ease_out_quint, prelude::*, px,
+    uniform_list,
 };
 use crate::icons::{Icon, IconSize, LucideIcon};
 
 use super::cursor_blink::{CursorBlink, is_mounted_and_focused};
+use super::feedback::Spinner;
 use super::theme::{ANIM_FAST, ActiveTheme, Theme, tabular_numerals};
 use super::tooltip::Tooltip;
 
@@ -30,8 +33,71 @@ const INLINE_PAIR_MAX_CHARS: usize = 24;
 const VALUE_TOOLTIP_MIN_CHARS: usize = 22;
 /// Character threshold above which a popover facet option attaches a full-label hover tooltip.
 const FACET_TOOLTIP_MIN_CHARS: usize = 36;
+/// Character threshold above which a code-pill action row attaches a full-value hover tooltip.
+const PILL_TOOLTIP_MIN_CHARS: usize = 26;
 /// Maximum values listed individually inside a chip hover tooltip before summarizing `+N more`.
 const TOOLTIP_MAX_LISTED_VALUES: usize = 10;
+
+/// Detects slash-delimited regex input typed into a standard filter field, e.g. `/claude.*4/`
+/// or `/neon|opus/i`, without mistaking slash-separated values like `google/gemini-4-neon`.
+pub fn parse_slash_regex(input: &str) -> Option<&str> {
+    let trimmed = input.trim();
+    let rest = trimmed.strip_prefix('/')?;
+    let inner = rest
+        .strip_suffix("/i")
+        .or_else(|| rest.strip_suffix('/'))?;
+    let body = inner.trim();
+    (!body.is_empty()).then_some(body)
+}
+
+/// Inserts ASCII thousands commas into a count (`949757` -> `"949,757"`).
+fn format_count(n: usize) -> String {
+    let s = n.to_string();
+    if s.len() <= 3 {
+        return s;
+    }
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Sanitizes highlight byte ranges so they are strictly sorted, non-overlapping, in-bounds,
+/// and aligned to UTF-8 character boundaries in `text` before passing to [`StyledText`].
+fn sanitize_highlights(text: &str, ranges: &[Range<usize>]) -> Vec<Range<usize>> {
+    if text.is_empty() || ranges.is_empty() {
+        return Vec::new();
+    }
+    let len = text.len();
+    let mut valid: Vec<Range<usize>> = ranges
+        .iter()
+        .filter_map(|r| {
+            let start = r.start.min(len);
+            let end = r.end.min(len);
+            (start < end && text.is_char_boundary(start) && text.is_char_boundary(end))
+                .then_some(start..end)
+        })
+        .collect();
+    if valid.is_empty() {
+        return valid;
+    }
+    valid.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.end.cmp(&b.end)));
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(valid.len());
+    for r in valid {
+        if let Some(last) = merged.last_mut()
+            && r.start <= last.end
+        {
+            last.end = last.end.max(r.end);
+        } else {
+            merged.push(r);
+        }
+    }
+    merged
+}
 
 /// Allocation-free ASCII case-insensitive substring check with Unicode fallback.
 #[inline]
@@ -73,8 +139,10 @@ pub enum FilterOperator {
     OneOf,
     /// Multi-value set exclusion (`is not one of`).
     NotOneOf,
-    /// Substring match (`contains`).
+    /// Case-insensitive multi-term substring match (`contains`).
     Contains,
+    /// Regular expression match (`~`).
+    Regex,
 }
 
 impl FilterOperator {
@@ -86,12 +154,70 @@ impl FilterOperator {
             Self::OneOf => "is one of",
             Self::NotOneOf => "is not one of",
             Self::Contains => "contains",
+            Self::Regex => "~",
+        }
+    }
+
+    /// Short description shown next to the operator symbol in the operator picker.
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Eq => "is",
+            Self::Neq => "is not",
+            Self::OneOf => "any of several values",
+            Self::NotOneOf => "none of several values",
+            Self::Contains => "matches text terms",
+            Self::Regex => "matches regex (RE2)",
         }
     }
 
     /// Returns `true` when this operator accepts multiple checkbox-selected values.
     pub fn is_multi(self) -> bool {
         matches!(self, Self::OneOf | Self::NotOneOf)
+    }
+
+    /// Returns `true` when this operator holds a single pattern (`contains` or `~`).
+    pub fn is_pattern(self) -> bool {
+        matches!(self, Self::Contains | Self::Regex)
+    }
+}
+
+/// Active preview bucket when inspecting a pattern operator (`contains` or `~`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FilterPreviewTab {
+    /// Values satisfying the pattern.
+    #[default]
+    Matched,
+    /// Values not satisfying the pattern (inspect-only).
+    Unmatched,
+}
+
+/// Summary counts displayed in the `Matched (N)` / `Unmatched (M)` preview header tabs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FilterPreviewSummary {
+    /// Total distinct values matching the pattern (`None` while loading or unknown).
+    pub matched_count: Option<usize>,
+    /// Total distinct values not matching the pattern (`None` while loading or unknown).
+    pub unmatched_count: Option<usize>,
+}
+
+/// Segment inside a popover footer hint line (plain text or inline monospace code badge).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FilterHintSegment {
+    /// Plain muted hint text.
+    Text(SharedString),
+    /// Inline monospace code chip (e.g. `"/regex/"`, `"(?-i)"`).
+    Code(SharedString),
+}
+
+impl FilterHintSegment {
+    /// Creates a plain-text hint segment.
+    pub fn text(s: impl Into<SharedString>) -> Self {
+        Self::Text(s.into())
+    }
+
+    /// Creates an inline monospace code segment.
+    pub fn code(s: impl Into<SharedString>) -> Self {
+        Self::Code(s.into())
     }
 }
 
@@ -136,15 +262,34 @@ impl FilterFieldDef {
     }
 }
 
-/// One suggested facet value with an optional right-aligned hit count.
+/// One suggested facet value or pattern action row in the [`FilterBar`] popover.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FilterFacetOption {
-    /// Underlying filter value (e.g. `"anthropic"`).
+    /// Underlying filter value (e.g. `"anthropic"`, or raw regex/contains pattern).
     pub value: SharedString,
     /// Display label (defaults to `value`).
     pub label: SharedString,
-    /// Optional facet match count (e.g. `Some(309)`).
+    /// Optional facet match count (e.g. `Some(309)`), formatted right-aligned when `detail` is `None`.
     pub count: Option<usize>,
+    /// Optional UTF-8 byte ranges in `label` to highlight (e.g. fuzzy or regex match spans).
+    pub highlights: Vec<Range<usize>>,
+    /// When set alongside `code_pill`, renders a clean action row: `<prefix> <code-pill>`
+    /// (e.g. `Match values containing [neon]`, `Match regex [/.*claude.*/]`, `Use [neon]`).
+    pub action_prefix: Option<SharedString>,
+    /// Monospace rounded pill shown next to `action_prefix` (ellipsizes internally on long input).
+    pub code_pill: Option<SharedString>,
+    /// Optional right-aligned summary text overriding `count` (e.g. `"3 matches · 952,046 records"`).
+    pub detail: Option<SharedString>,
+    /// Tints `detail` in the theme's warning color (e.g. when `0 matches`).
+    pub warning_detail: bool,
+    /// Optional operator override applied when committing this option (e.g. `Contains`, `Regex`,
+    /// or `Eq` when clicking a matched preview row to narrow to a single exact value).
+    pub target_operator: Option<FilterOperator>,
+    /// Renders `label` in the theme's monospace font (used for pattern preview values).
+    pub monospace: bool,
+    /// Marks the row as inspect-only (cannot be clicked or highlighted by keyboard arrows; used
+    /// for `Unmatched` preview items).
+    pub disabled: bool,
 }
 
 impl FilterFacetOption {
@@ -155,6 +300,14 @@ impl FilterFacetOption {
             label: value.clone(),
             value,
             count,
+            highlights: Vec::new(),
+            action_prefix: None,
+            code_pill: None,
+            detail: None,
+            warning_detail: false,
+            target_operator: None,
+            monospace: false,
+            disabled: false,
         }
     }
 
@@ -163,7 +316,121 @@ impl FilterFacetOption {
         self.label = label.into();
         self
     }
+
+    /// Sets UTF-8 byte ranges inside `label` to highlight as matched text.
+    pub fn highlights(mut self, ranges: impl IntoIterator<Item = Range<usize>>) -> Self {
+        self.highlights = ranges.into_iter().collect();
+        self
+    }
+
+    /// Configures this row as an action pill: `<prefix> <code_pill>` (e.g. `Match regex` + `/foo/`).
+    pub fn action_pill(
+        mut self,
+        prefix: impl Into<SharedString>,
+        code_pill: impl Into<SharedString>,
+    ) -> Self {
+        self.action_prefix = Some(prefix.into());
+        self.code_pill = Some(code_pill.into());
+        self
+    }
+
+    /// Sets custom right-aligned summary text (takes precedence over numeric `count`).
+    pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    /// Tints the right-aligned `detail` with the theme's warning color (e.g. zero-match indicator).
+    pub fn warning_detail(mut self, warning: bool) -> Self {
+        self.warning_detail = warning;
+        self
+    }
+
+    /// Overrides the operator used when this option is selected (e.g. switching `=` -> `contains` / `~`).
+    pub fn target_operator(mut self, operator: FilterOperator) -> Self {
+        self.target_operator = Some(operator);
+        self
+    }
+
+    /// Renders `label` using the theme's monospace font family.
+    pub fn monospace(mut self, monospace: bool) -> Self {
+        self.monospace = monospace;
+        self
+    }
+
+    /// Marks this option as inspect-only (skipped by keyboard navigation and ignored on click).
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
 }
+
+/// Borrowed query context passed to a rich [`FacetQueryProvider`].
+#[derive(Clone, Copy, Debug)]
+pub struct FilterFacetQuery<'a> {
+    /// Currently committed sibling clauses.
+    pub clauses: &'a [FilterClause],
+    /// Field key currently being edited.
+    pub field: &'a str,
+    /// Active operator for this draft (`FilterOperator::Regex` when `/regex/` shortcut is active).
+    pub operator: FilterOperator,
+    /// Raw text currently typed in the filter input.
+    pub raw_query: &'a str,
+    /// Effective search or pattern text (trimmed `raw_query`, or inner regex body when `via_slash_regex`).
+    pub query: &'a str,
+    /// `true` when regex preview was activated via `/regex/` shortcut from a non-pattern operator.
+    pub via_slash_regex: bool,
+    /// Already-checked pending values in a multi-value draft (`OneOf` / `NotOneOf`).
+    pub pending: &'a [SharedString],
+    /// Currently selected preview tab (`Matched` or `Unmatched`).
+    pub preview_tab: FilterPreviewTab,
+}
+
+/// Owned snapshot of an active value-step query emitted to an optional async observer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FilterFacetRequest {
+    /// Currently committed sibling clauses.
+    pub clauses: Vec<FilterClause>,
+    /// Field key currently being edited.
+    pub field: SharedString,
+    /// Effective operator (`FilterOperator::Regex` when `/regex/` shortcut is active).
+    pub operator: FilterOperator,
+    /// Raw text typed in the input.
+    pub raw_query: String,
+    /// Effective trimmed search or pattern query.
+    pub query: String,
+    /// `true` when regex preview was activated via `/regex/` shortcut.
+    pub via_slash_regex: bool,
+    /// Active preview tab (`Matched` or `Unmatched`).
+    pub preview_tab: FilterPreviewTab,
+}
+
+/// Structured popover data returned by a [`FacetQueryProvider`].
+#[derive(Clone, Debug, Default)]
+pub struct FilterFacetResponse {
+    /// Ordered popover rows (action pills and/or facet values).
+    pub options: Vec<FilterFacetOption>,
+    /// Inline validation error (e.g. invalid RE2 regex). When `Some`, Enter is blocked and the
+    /// error is rendered inside the popover.
+    pub error: Option<SharedString>,
+    /// Optional `Matched (N)` / `Unmatched (M)` preview header tab metadata.
+    pub preview: Option<FilterPreviewSummary>,
+    /// Optional header text displayed above the list (when `preview` is `None`).
+    pub header: Option<SharedString>,
+    /// Optional footer hint segments (plain text + inline code chips).
+    pub footer: Option<Vec<FilterHintSegment>>,
+    /// Optional empty-state message overriding `"No matching values"`.
+    pub empty_message: Option<SharedString>,
+    /// Unchecked values offered via a `"Select all N"` button in multi-value mode.
+    pub select_all_values: Vec<SharedString>,
+    /// Shows a subtle spinner in the preview header while remote suggestions load.
+    pub loading: bool,
+}
+
+/// Rich callback computing suggestions, match highlights, preview tabs, validation errors,
+/// and contextual hints from a [`FilterFacetQuery`].
+pub type FacetQueryProvider =
+    Rc<dyn Fn(&FilterFacetQuery<'_>) -> FilterFacetResponse + 'static>;
 
 /// One committed structured filter predicate (`Provider = anthropic` or `Model is one of ...`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,10 +488,17 @@ impl FilterClause {
             FilterOperator::Neq => self.values.iter().all(|v| v.as_ref() != candidate),
             FilterOperator::OneOf => self.values.iter().any(|v| v.as_ref() == candidate),
             FilterOperator::NotOneOf => self.values.iter().all(|v| v.as_ref() != candidate),
-            FilterOperator::Contains => self
-                .values
-                .iter()
-                .any(|v| contains_case_insensitive(candidate, v.as_ref())),
+            FilterOperator::Contains => self.values.iter().any(|v| {
+                let mut terms = v.split_whitespace().peekable();
+                terms.peek().is_some()
+                    && terms.all(|term| contains_case_insensitive(candidate, term))
+            }),
+            FilterOperator::Regex => self.values.iter().any(|v| {
+                let pat = v.trim();
+                !pat.is_empty()
+                    && regex::Regex::new(&format!("(?i:{pat})"))
+                        .is_ok_and(|re| re.is_match(candidate))
+            }),
         }
     }
 }
@@ -293,8 +567,11 @@ enum FilterDraft {
 
 struct CachedFacets {
     field: SharedString,
-    query: String,
-    options: Rc<[FilterFacetOption]>,
+    operator: FilterOperator,
+    raw_query: String,
+    preview_tab: FilterPreviewTab,
+    pending: SmallVec<[SharedString; 4]>,
+    response: Rc<FilterFacetResponse>,
 }
 
 /// Interactive state entity backing a [`FilterBar`].
@@ -306,10 +583,15 @@ pub struct FilterBarState {
     editing_original: Option<(usize, FilterClause)>,
     draft: FilterDraft,
     query: String,
+    preview_tab: FilterPreviewTab,
     open: bool,
     highlighted: usize,
+    unique_fields: bool,
     placeholder: SharedString,
     facet_provider: FacetProvider,
+    facet_query_provider: Option<FacetQueryProvider>,
+    on_facet_request: Option<Rc<dyn Fn(FilterFacetRequest, &mut App) + 'static>>,
+    last_notified_request: Option<FilterFacetRequest>,
     value_label: Option<ValueLabelFormatter>,
     cached_facets: RefCell<Option<CachedFacets>>,
     scroll_handle: UniformListScrollHandle,
@@ -322,6 +604,14 @@ impl EventEmitter<FilterBarEvent> for FilterBarState {}
 impl Focusable for FilterBarState {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus_handle.clone()
+    }
+}
+
+fn active_facet_index(options: &[FilterFacetOption], highlighted: usize) -> Option<usize> {
+    if options.get(highlighted).is_some_and(|opt| !opt.disabled) {
+        Some(highlighted)
+    } else {
+        options.iter().position(|opt| !opt.disabled)
     }
 }
 
@@ -338,10 +628,15 @@ impl FilterBarState {
             editing_original: None,
             draft: FilterDraft::Field,
             query: String::new(),
+            preview_tab: FilterPreviewTab::Matched,
             open: false,
             highlighted: 0,
+            unique_fields: false,
             placeholder: "Filter by field, operator, value...".into(),
             facet_provider: Rc::new(facet_provider),
+            facet_query_provider: None,
+            on_facet_request: None,
+            last_notified_request: None,
             value_label: None,
             cached_facets: RefCell::new(None),
             scroll_handle: UniformListScrollHandle::new(),
@@ -358,6 +653,34 @@ impl FilterBarState {
     /// Sets the placeholder text shown when no filters are active.
     pub fn placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
         self.placeholder = placeholder.into();
+        self
+    }
+
+    /// Enforces at most one clause per field: committing a new clause for an already-filtered
+    /// field replaces its existing clause in place.
+    pub fn unique_fields(mut self, unique: bool) -> Self {
+        self.unique_fields = unique;
+        self
+    }
+
+    /// Installs a rich [`FacetQueryProvider`] returning suggestions, match highlights,
+    /// `Matched`/`Unmatched` preview tabs, validation errors, and contextual footer hints.
+    pub fn facet_query_provider(
+        mut self,
+        provider: impl Fn(&FilterFacetQuery<'_>) -> FilterFacetResponse + 'static,
+    ) -> Self {
+        self.facet_query_provider = Some(Rc::new(provider));
+        self
+    }
+
+    /// Installs an observer notified (via deferred dispatch) whenever the active value-step
+    /// query, operator, or preview tab changes — useful for debounced remote facet fetches on
+    /// truncated datasets.
+    pub fn on_facet_request(
+        mut self,
+        observer: impl Fn(FilterFacetRequest, &mut App) + 'static,
+    ) -> Self {
+        self.on_facet_request = Some(Rc::new(observer));
         self
     }
 
@@ -378,6 +701,70 @@ impl FilterBarState {
         cx.notify();
     }
 
+    /// Returns `true` when the popover menu is currently open.
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Returns the currently selected pattern preview tab (`Matched` or `Unmatched`).
+    pub fn preview_tab(&self) -> FilterPreviewTab {
+        self.preview_tab
+    }
+
+    /// Switches the active pattern preview tab (`Matched` or `Unmatched`).
+    pub fn set_preview_tab(&mut self, tab: FilterPreviewTab, cx: &mut Context<Self>) {
+        if self.preview_tab != tab {
+            self.preview_tab = tab;
+            self.highlighted = 0;
+            self.invalidate_facet_cache();
+            self.notify_facet_observer(cx);
+            self.blink.reset(cx);
+            cx.notify();
+        }
+    }
+
+    /// Programmatically opens the popover directly on `field_key` with `operator` and `initial_query`.
+    pub fn open_field_value(
+        &mut self,
+        field_key: &str,
+        operator: FilterOperator,
+        initial_query: impl Into<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.restore_editing_original();
+        let field_label = self
+            .fields
+            .iter()
+            .find(|f| f.key.as_ref() == field_key)
+            .map(|f| f.label.clone())
+            .unwrap_or_else(|| SharedString::from(field_key.to_owned()));
+        let field: SharedString = field_key.to_owned().into();
+        self.draft = if operator.is_multi() {
+            FilterDraft::MultiValue {
+                field,
+                field_label,
+                operator,
+                pending: SmallVec::new(),
+            }
+        } else {
+            FilterDraft::SingleValue {
+                field,
+                field_label,
+                operator,
+            }
+        };
+        self.query = initial_query.into();
+        self.preview_tab = FilterPreviewTab::Matched;
+        self.highlighted = 0;
+        self.open = true;
+        self.invalidate_facet_cache();
+        self.notify_facet_observer(cx);
+        self.blink.reset(cx);
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
     /// Seeds initial [`FilterClause`]s.
     pub fn initial_clauses(mut self, clauses: Vec<FilterClause>) -> Self {
         self.clauses = clauses;
@@ -391,6 +778,85 @@ impl FilterBarState {
 
     fn invalidate_facet_cache(&self) {
         *self.cached_facets.borrow_mut() = None;
+    }
+
+    fn field_allows_regex(&self, field_key: &str) -> bool {
+        self.fields
+            .iter()
+            .find(|f| f.key.as_ref() == field_key)
+            .is_some_and(|f| f.operators.contains(&FilterOperator::Regex))
+    }
+
+    /// Resolves `(field_key, effective_operator, effective_query, via_slash_regex, pending)`
+    /// for the current value-step draft, transparently promoting `/regex/` input to `Regex`.
+    fn effective_value_context(
+        &self,
+    ) -> Option<(&str, FilterOperator, &str, bool, &[SharedString])> {
+        match &self.draft {
+            FilterDraft::SingleValue {
+                field, operator, ..
+            } => {
+                if !operator.is_pattern()
+                    && self.field_allows_regex(field.as_ref())
+                    && let Some(body) = parse_slash_regex(&self.query)
+                {
+                    return Some((field.as_ref(), FilterOperator::Regex, body, true, &[]));
+                }
+                Some((field.as_ref(), *operator, self.query.trim(), false, &[]))
+            }
+            FilterDraft::MultiValue {
+                field,
+                operator,
+                pending,
+                ..
+            } => {
+                if pending.is_empty()
+                    && self.field_allows_regex(field.as_ref())
+                    && let Some(body) = parse_slash_regex(&self.query)
+                {
+                    return Some((field.as_ref(), FilterOperator::Regex, body, true, &[]));
+                }
+                Some((
+                    field.as_ref(),
+                    *operator,
+                    self.query.trim(),
+                    false,
+                    pending.as_slice(),
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn notify_facet_observer(&mut self, cx: &mut Context<Self>) {
+        let Some(observer) = self.on_facet_request.clone() else {
+            return;
+        };
+        if !self.open {
+            self.last_notified_request = None;
+            return;
+        }
+        let Some((field, operator, query, via_slash_regex, _)) = self.effective_value_context()
+        else {
+            self.last_notified_request = None;
+            return;
+        };
+        let req = FilterFacetRequest {
+            clauses: self.clauses.clone(),
+            field: SharedString::from(field.to_owned()),
+            operator,
+            raw_query: self.query.clone(),
+            query: query.to_owned(),
+            via_slash_regex,
+            preview_tab: self.preview_tab,
+        };
+        if self.last_notified_request.as_ref() == Some(&req) {
+            return;
+        }
+        self.last_notified_request = Some(req.clone());
+        cx.defer(move |cx| {
+            observer(req, cx);
+        });
     }
 
     /// Returns `true` if any clause matches `(field, value)` with `=` or `is one of`.
@@ -492,8 +958,10 @@ impl FilterBarState {
         self.editing_original = None;
         self.draft = FilterDraft::Field;
         self.query.clear();
+        self.preview_tab = FilterPreviewTab::Matched;
         self.highlighted = 0;
         self.open = false;
+        self.last_notified_request = None;
         self.invalidate_facet_cache();
         self.blink.reset(cx);
         if changed {
@@ -517,6 +985,7 @@ impl FilterBarState {
         self.open = true;
         self.highlighted = 0;
         self.invalidate_facet_cache();
+        self.notify_facet_observer(cx);
         self.blink.reset(cx);
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -527,10 +996,12 @@ impl FilterBarState {
         if restored {
             self.draft = FilterDraft::Field;
             self.query.clear();
+            self.preview_tab = FilterPreviewTab::Matched;
             self.highlighted = 0;
         }
         if self.open || restored {
             self.open = false;
+            self.last_notified_request = None;
             self.invalidate_facet_cache();
             cx.notify();
         }
@@ -548,9 +1019,11 @@ impl FilterBarState {
         };
         self.editing_original = Some((index, clause));
         self.query.clear();
+        self.preview_tab = FilterPreviewTab::Matched;
         self.highlighted = 0;
         self.open = true;
         self.invalidate_facet_cache();
+        self.notify_facet_observer(cx);
         self.blink.reset(cx);
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -562,6 +1035,15 @@ impl FilterBarState {
             return;
         }
         let clause = self.clauses.remove(index);
+        let initial_query = if clause.operator.is_pattern() {
+            clause
+                .values
+                .first()
+                .map(|v| v.to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         self.draft = if clause.operator.is_multi() {
             FilterDraft::MultiValue {
                 field: clause.field.clone(),
@@ -577,10 +1059,12 @@ impl FilterBarState {
             }
         };
         self.editing_original = Some((index, clause));
-        self.query.clear();
+        self.query = initial_query;
+        self.preview_tab = FilterPreviewTab::Matched;
         self.highlighted = 0;
         self.open = true;
         self.invalidate_facet_cache();
+        self.notify_facet_observer(cx);
         self.blink.reset(cx);
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -609,32 +1093,68 @@ impl FilterBarState {
         let q = self.query.trim();
         ops.iter()
             .copied()
-            .filter(|op| q.is_empty() || contains_case_insensitive(op.label(), q))
+            .filter(|op| {
+                q.is_empty()
+                    || contains_case_insensitive(op.label(), q)
+                    || contains_case_insensitive(op.description(), q)
+            })
             .collect()
     }
 
-    /// Returns cached facet suggestions for `(field_key, query)`, avoiding repeated
-    /// `facet_provider` calls across arrow-key navigation, checkbox toggles, and renders.
-    fn matching_facets(&self, field_key: &str) -> Rc<[FilterFacetOption]> {
-        let q = self.query.trim();
+    /// Returns the cached [`FilterFacetResponse`] for the active value-step draft.
+    fn matching_facet_response(&self) -> Rc<FilterFacetResponse> {
+        let Some((field_key, effective_op, effective_query, via_slash_regex, pending)) =
+            self.effective_value_context()
+        else {
+            return Rc::new(FilterFacetResponse::default());
+        };
         if let Some(cached) = self.cached_facets.borrow().as_ref()
             && cached.field.as_ref() == field_key
-            && cached.query == q
+            && cached.operator == effective_op
+            && cached.raw_query == self.query
+            && cached.preview_tab == self.preview_tab
+            && cached.pending.as_slice() == pending
         {
-            return cached.options.clone();
+            return cached.response.clone();
         }
-        let options: Rc<[FilterFacetOption]> =
-            Rc::from((self.facet_provider)(&self.clauses, field_key, q));
+        let response = if let Some(provider) = &self.facet_query_provider {
+            provider(&FilterFacetQuery {
+                clauses: &self.clauses,
+                field: field_key,
+                operator: effective_op,
+                raw_query: &self.query,
+                query: effective_query,
+                via_slash_regex,
+                pending,
+                preview_tab: self.preview_tab,
+            })
+        } else {
+            FilterFacetResponse {
+                options: (self.facet_provider)(&self.clauses, field_key, effective_query),
+                ..Default::default()
+            }
+        };
+        let response = Rc::new(response);
         *self.cached_facets.borrow_mut() = Some(CachedFacets {
             field: SharedString::from(field_key.to_owned()),
-            query: q.to_owned(),
-            options: options.clone(),
+            operator: effective_op,
+            raw_query: self.query.clone(),
+            preview_tab: self.preview_tab,
+            pending: pending.iter().cloned().collect(),
+            response: response.clone(),
         });
-        options
+        response
+    }
+
+    /// Returns cached facet suggestions for the current draft (kept for backwards-compatible callers/tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn matching_facets(&self, _field_key: &str) -> Rc<[FilterFacetOption]> {
+        Rc::from(self.matching_facet_response().options.as_slice())
     }
 
     fn choose_field(&mut self, field: &FilterFieldDef, cx: &mut Context<Self>) {
         self.query.clear();
+        self.preview_tab = FilterPreviewTab::Matched;
         self.highlighted = 0;
         self.invalidate_facet_cache();
         if field.operators.len() == 1 {
@@ -660,6 +1180,7 @@ impl FilterBarState {
             };
         }
         self.open = true;
+        self.notify_facet_observer(cx);
         self.blink.reset(cx);
         cx.notify();
     }
@@ -669,13 +1190,27 @@ impl FilterBarState {
             FilterDraft::Operator { field, field_label } => (field.clone(), field_label.clone()),
             _ => return,
         };
-        let carried_values: SmallVec<[SharedString; 4]> = self
+        let orig_same_field = self
             .editing_original
             .as_ref()
             .filter(|(_, orig)| orig.field == field)
-            .map(|(_, orig)| orig.values.clone())
+            .map(|(_, orig)| orig);
+        let carried_multi: SmallVec<[SharedString; 4]> = orig_same_field
+            .filter(|orig| !orig.operator.is_pattern())
+            .map(|orig| orig.values.clone())
             .unwrap_or_default();
-        self.query.clear();
+        let initial_pattern_query = if op.is_pattern() {
+            orig_same_field
+                .filter(|orig| {
+                    orig.values.len() == 1 && orig.values[0].as_ref() != "(none)"
+                })
+                .map(|orig| orig.values[0].to_string())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        self.query = initial_pattern_query;
+        self.preview_tab = FilterPreviewTab::Matched;
         self.highlighted = 0;
         self.invalidate_facet_cache();
         self.draft = if op.is_multi() {
@@ -683,7 +1218,7 @@ impl FilterBarState {
                 field,
                 field_label,
                 operator: op,
-                pending: carried_values,
+                pending: carried_multi,
             }
         } else {
             FilterDraft::SingleValue {
@@ -693,25 +1228,12 @@ impl FilterBarState {
             }
         };
         self.open = true;
+        self.notify_facet_observer(cx);
         self.blink.reset(cx);
         cx.notify();
     }
 
-    fn commit_single_value(&mut self, value: SharedString, cx: &mut Context<Self>) {
-        let (field, field_label, operator) = match &self.draft {
-            FilterDraft::SingleValue {
-                field,
-                field_label,
-                operator,
-            } => (field.clone(), field_label.clone(), *operator),
-            _ => return,
-        };
-        let new_clause = FilterClause {
-            field,
-            field_label,
-            operator,
-            values: smallvec::smallvec![value],
-        };
+    fn insert_or_replace_clause(&mut self, new_clause: FilterClause) -> bool {
         let unchanged = self
             .editing_original
             .as_ref()
@@ -719,15 +1241,55 @@ impl FilterBarState {
         if let Some((orig_idx, _)) = self.editing_original.take() {
             let insert_at = orig_idx.min(self.clauses.len());
             self.clauses.insert(insert_at, new_clause);
+        } else if self.unique_fields
+            && let Some(pos) = self.clauses.iter().position(|c| c.field == new_clause.field)
+        {
+            if self.clauses[pos] == new_clause {
+                return false;
+            }
+            self.clauses[pos] = new_clause;
         } else {
             self.clauses.push(new_clause);
         }
+        !unchanged
+    }
+
+    fn commit_single_value_with_op(
+        &mut self,
+        value: SharedString,
+        op_override: Option<FilterOperator>,
+        cx: &mut Context<Self>,
+    ) {
+        let (field, field_label, base_op) = match &self.draft {
+            FilterDraft::SingleValue {
+                field,
+                field_label,
+                operator,
+            }
+            | FilterDraft::MultiValue {
+                field,
+                field_label,
+                operator,
+                ..
+            } => (field.clone(), field_label.clone(), *operator),
+            _ => return,
+        };
+        let operator = op_override.unwrap_or(base_op);
+        let new_clause = FilterClause {
+            field,
+            field_label,
+            operator,
+            values: smallvec::smallvec![value],
+        };
+        let changed = self.insert_or_replace_clause(new_clause);
         self.draft = FilterDraft::Field;
         self.query.clear();
+        self.preview_tab = FilterPreviewTab::Matched;
         self.highlighted = 0;
+        self.last_notified_request = None;
         self.invalidate_facet_cache();
         self.blink.reset(cx);
-        if !unchanged {
+        if changed {
             cx.emit(FilterBarEvent::Change(self.clauses.clone()));
         }
         cx.notify();
@@ -740,8 +1302,26 @@ impl FilterBarState {
             } else {
                 pending.push(value);
             }
+            self.invalidate_facet_cache();
             self.blink.reset(cx);
             cx.notify();
+        }
+    }
+
+    fn select_all_multi(&mut self, values: Vec<SharedString>, cx: &mut Context<Self>) {
+        if let FilterDraft::MultiValue { pending, .. } = &mut self.draft {
+            let mut added = false;
+            for v in values {
+                if !pending.contains(&v) {
+                    pending.push(v);
+                    added = true;
+                }
+            }
+            if added {
+                self.invalidate_facet_cache();
+                self.blink.reset(cx);
+                cx.notify();
+            }
         }
     }
 
@@ -750,6 +1330,7 @@ impl FilterBarState {
             && !pending.is_empty()
         {
             pending.clear();
+            self.invalidate_facet_cache();
             self.blink.reset(cx);
             cx.notify();
         }
@@ -771,8 +1352,14 @@ impl FilterBarState {
             _ => return,
         };
         if pending.is_empty() {
-            let facets = self.matching_facets(field.as_ref());
-            if let Some(opt) = facets.get(self.highlighted) {
+            let response = self.matching_facet_response();
+            if let Some(idx) = active_facet_index(&response.options, self.highlighted)
+                && let Some(opt) = response.options.get(idx)
+            {
+                if let Some(op_override) = opt.target_operator {
+                    self.commit_single_value_with_op(opt.value.clone(), Some(op_override), cx);
+                    return;
+                }
                 pending.push(opt.value.clone());
             } else if !self.query.trim().is_empty() {
                 pending.push(self.query.trim().to_string().into());
@@ -786,22 +1373,15 @@ impl FilterBarState {
             operator,
             values: pending,
         };
-        let unchanged = self
-            .editing_original
-            .as_ref()
-            .is_some_and(|(_, orig)| orig == &new_clause);
-        if let Some((orig_idx, _)) = self.editing_original.take() {
-            let insert_at = orig_idx.min(self.clauses.len());
-            self.clauses.insert(insert_at, new_clause);
-        } else {
-            self.clauses.push(new_clause);
-        }
+        let changed = self.insert_or_replace_clause(new_clause);
         self.draft = FilterDraft::Field;
         self.query.clear();
+        self.preview_tab = FilterPreviewTab::Matched;
         self.highlighted = 0;
+        self.last_notified_request = None;
         self.invalidate_facet_cache();
         self.blink.reset(cx);
-        if !unchanged {
+        if changed {
             cx.emit(FilterBarEvent::Change(self.clauses.clone()));
         }
         cx.notify();
@@ -811,7 +1391,12 @@ impl FilterBarState {
         let woke = self.blink.reset(cx);
         if !self.query.is_empty() {
             self.query.pop();
+            if self.query.trim().is_empty() {
+                self.preview_tab = FilterPreviewTab::Matched;
+            }
             self.highlighted = 0;
+            self.invalidate_facet_cache();
+            self.notify_facet_observer(cx);
             cx.notify();
             return;
         }
@@ -830,7 +1415,10 @@ impl FilterBarState {
                         field_label: field_label.clone(),
                     };
                 }
+                self.preview_tab = FilterPreviewTab::Matched;
                 self.highlighted = 0;
+                self.invalidate_facet_cache();
+                self.notify_facet_observer(cx);
                 cx.notify();
             }
             FilterDraft::SingleValue {
@@ -840,12 +1428,17 @@ impl FilterBarState {
                     field: field.clone(),
                     field_label: field_label.clone(),
                 };
+                self.preview_tab = FilterPreviewTab::Matched;
                 self.highlighted = 0;
+                self.invalidate_facet_cache();
+                self.notify_facet_observer(cx);
                 cx.notify();
             }
             FilterDraft::Operator { .. } => {
                 self.draft = FilterDraft::Field;
+                self.preview_tab = FilterPreviewTab::Matched;
                 self.highlighted = 0;
+                self.last_notified_request = None;
                 if self.editing_original.take().is_some() {
                     self.invalidate_facet_cache();
                     cx.emit(FilterBarEvent::Change(self.clauses.clone()));
@@ -865,12 +1458,40 @@ impl FilterBarState {
         }
     }
 
-    fn current_option_count(&self) -> usize {
+    fn move_highlight(&mut self, delta: isize) {
         match &self.draft {
-            FilterDraft::Field => self.matching_fields().len(),
-            FilterDraft::Operator { field, .. } => self.matching_operators(field.as_ref()).len(),
-            FilterDraft::SingleValue { field, .. } | FilterDraft::MultiValue { field, .. } => {
-                self.matching_facets(field.as_ref()).len()
+            FilterDraft::Field => {
+                let count = self.matching_fields().len();
+                if count > 0 {
+                    self.highlighted =
+                        ((self.highlighted as isize + delta).rem_euclid(count as isize)) as usize;
+                }
+            }
+            FilterDraft::Operator { field, .. } => {
+                let count = self.matching_operators(field.as_ref()).len();
+                if count > 0 {
+                    self.highlighted =
+                        ((self.highlighted as isize + delta).rem_euclid(count as isize)) as usize;
+                }
+            }
+            FilterDraft::SingleValue { .. } | FilterDraft::MultiValue { .. } => {
+                let response = self.matching_facet_response();
+                let options = &response.options;
+                let count = options.len();
+                if count == 0 {
+                    return;
+                }
+                let start = active_facet_index(options, self.highlighted).unwrap_or(0);
+                for step in 1..=count {
+                    let candidate = ((start as isize + delta * step as isize)
+                        .rem_euclid(count as isize)) as usize;
+                    if !options[candidate].disabled {
+                        self.highlighted = candidate;
+                        self.scroll_handle
+                            .scroll_to_item(self.highlighted, ScrollStrategy::Nearest);
+                        return;
+                    }
+                }
             }
         }
     }
@@ -886,8 +1507,35 @@ impl FilterBarState {
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+        let primary_mod = mods.control || mods.platform;
         if key == "tab" {
             self.handle_tab(event, cx);
+            return;
+        }
+        if primary_mod && key.eq_ignore_ascii_case("v") && !mods.alt {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let cleaned: String = text.chars().filter(|c| !c.is_control()).collect();
+                if !cleaned.is_empty() {
+                    self.open = true;
+                    self.query.push_str(&cleaned);
+                    self.highlighted = 0;
+                    self.invalidate_facet_cache();
+                    self.notify_facet_observer(cx);
+                    self.blink.reset(cx);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        if primary_mod && key == "backspace" && !self.query.is_empty() {
+            self.query.clear();
+            self.preview_tab = FilterPreviewTab::Matched;
+            self.highlighted = 0;
+            self.invalidate_facet_cache();
+            self.notify_facet_observer(cx);
+            self.blink.reset(cx);
+            cx.notify();
             return;
         }
         match key {
@@ -896,52 +1544,49 @@ impl FilterBarState {
                 self.open = false;
                 self.draft = FilterDraft::Field;
                 self.query.clear();
+                self.preview_tab = FilterPreviewTab::Matched;
                 self.highlighted = 0;
+                self.last_notified_request = None;
                 self.invalidate_facet_cache();
                 self.blink.reset(cx);
                 cx.notify();
             }
             "down" => {
                 self.open = true;
-                let count = self.current_option_count();
-                if count > 0 {
-                    self.highlighted = (self.highlighted + 1) % count;
-                    self.scroll_handle
-                        .scroll_to_item(self.highlighted, ScrollStrategy::Nearest);
-                }
+                self.move_highlight(1);
                 self.blink.reset(cx);
                 cx.notify();
             }
             "up" => {
                 self.open = true;
-                let count = self.current_option_count();
-                if count > 0 {
-                    self.highlighted = (self.highlighted + count - 1) % count;
-                    self.scroll_handle
-                        .scroll_to_item(self.highlighted, ScrollStrategy::Nearest);
-                }
+                self.move_highlight(-1);
                 self.blink.reset(cx);
                 cx.notify();
             }
             "backspace" => self.step_back(cx),
-            "space" if self.query.is_empty() => {
-                if let FilterDraft::MultiValue { field, .. } = &self.draft {
-                    let facets = self.matching_facets(field.as_ref());
-                    if let Some(opt) = facets.get(self.highlighted) {
-                        self.toggle_multi_value(opt.value.clone(), cx);
-                    }
+            "space" if self.query.is_empty() && matches!(self.draft, FilterDraft::MultiValue { .. }) => {
+                let response = self.matching_facet_response();
+                if let Some(idx) = active_facet_index(&response.options, self.highlighted)
+                    && let Some(opt) = response.options.get(idx)
+                {
+                    self.toggle_multi_value(opt.value.clone(), cx);
                 }
             }
             "enter" => self.commit_step(cx),
             _ => {
-                if !event.keystroke.modifiers.control
-                    && !event.keystroke.modifiers.platform
+                if !mods.control
+                    && !mods.platform
                     && let Some(ch) = &event.keystroke.key_char
                     && !ch.chars().any(|c| c.is_control())
                 {
                     self.open = true;
                     self.query.push_str(ch);
+                    if self.query.trim().is_empty() {
+                        self.preview_tab = FilterPreviewTab::Matched;
+                    }
                     self.highlighted = 0;
+                    self.invalidate_facet_cache();
+                    self.notify_facet_observer(cx);
                     self.blink.reset(cx);
                     cx.notify();
                 }
@@ -965,17 +1610,31 @@ impl FilterBarState {
                     self.choose_operator(op, cx);
                 }
             }
-            FilterDraft::SingleValue { field, .. } => {
-                let facets = self.matching_facets(field.as_ref());
-                if let Some(opt) = facets.get(self.highlighted) {
-                    self.commit_single_value(opt.value.clone(), cx);
-                } else if !self.query.trim().is_empty() {
-                    let custom: SharedString = self.query.trim().to_string().into();
-                    self.commit_single_value(custom, cx);
+            FilterDraft::SingleValue { .. } | FilterDraft::MultiValue { .. } => {
+                let Some((_, effective_op, effective_query, via_slash_regex, _)) =
+                    self.effective_value_context()
+                else {
+                    return;
+                };
+                let effective_query_owned = effective_query.to_owned();
+                let response = self.matching_facet_response();
+                if response.error.is_some() {
+                    return;
                 }
-            }
-            FilterDraft::MultiValue { .. } => {
-                self.commit_multi_values(cx);
+                let is_multi_mode =
+                    matches!(self.draft, FilterDraft::MultiValue { .. }) && !via_slash_regex;
+                if is_multi_mode {
+                    self.commit_multi_values(cx);
+                } else if let Some(idx) = active_facet_index(&response.options, self.highlighted)
+                    && let Some(opt) = response.options.get(idx)
+                {
+                    let op_override = opt
+                        .target_operator
+                        .or(via_slash_regex.then_some(FilterOperator::Regex));
+                    self.commit_single_value_with_op(opt.value.clone(), op_override, cx);
+                } else if !effective_query_owned.is_empty() && !effective_op.is_pattern() {
+                    self.commit_single_value_with_op(effective_query_owned.into(), None, cx);
+                }
             }
         }
     }
@@ -1029,6 +1688,7 @@ struct FilterClauseTooltip {
     field_label: SharedString,
     operator_label: &'static str,
     values: SmallVec<[TooltipValue; 4]>,
+    monospace: bool,
 }
 
 impl crate::Render for FilterClauseTooltip {
@@ -1037,6 +1697,10 @@ impl crate::Render for FilterClauseTooltip {
         let bg = theme.tooltip_bg;
         let fg = theme.tooltip_foreground;
         let border = theme.tooltip_border;
+        let mono = self
+            .monospace
+            .then(|| theme.mono_font_family.clone())
+            .flatten();
         let multi = self.values.len() > 1;
         let header = if multi {
             format!(
@@ -1066,6 +1730,7 @@ impl crate::Render for FilterClauseTooltip {
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(fg)
                             .font_features(tabular_numerals())
+                            .when_some(mono.clone(), |el, f| el.font_family(f))
                             .when(multi, |el| {
                                 el.child(
                                     div()
@@ -1151,10 +1816,22 @@ impl FilterBar {
         let state_op = self.state.clone();
         let state_val = self.state.clone();
         let state_rm = self.state.clone();
+        let is_regex = clause.operator == FilterOperator::Regex;
+        let is_pattern = clause.operator.is_pattern();
+        let mono = is_regex.then(|| theme.mono_font_family.clone()).flatten();
+
         let labels: SmallVec<[SharedString; 4]> = clause
             .values
             .iter()
-            .map(|v| format_value_label(value_label, clause.field.as_ref(), v))
+            .map(|v| {
+                if is_regex {
+                    SharedString::from(format!("/{v}/"))
+                } else if is_pattern {
+                    v.clone()
+                } else {
+                    format_value_label(value_label, clause.field.as_ref(), v)
+                }
+            })
             .collect();
         let (primary_val, extra_count) = display_value_parts(&labels);
         let val_max_w = if extra_count.is_some() {
@@ -1168,7 +1845,8 @@ impl FilterBar {
             .zip(labels.iter())
             .map(|(raw, label)| TooltipValue {
                 label: label.clone(),
-                raw: (!label.eq_ignore_ascii_case(raw.as_ref())).then(|| raw.clone()),
+                raw: (!is_pattern && !label.eq_ignore_ascii_case(raw.as_ref()))
+                    .then(|| raw.clone()),
             })
             .collect();
         let needs_tooltip = labels.len() > 1
@@ -1189,6 +1867,7 @@ impl FilterBar {
             .gap(px(5.))
             .overflow_hidden()
             .cursor_pointer()
+            .when(is_regex, |el| el.bg(theme.primary_soft.opacity(0.55)))
             .hover(move |s| s.bg(hover_bg))
             .on_click(move |_: &ClickEvent, window, cx| {
                 cx.stop_propagation();
@@ -1200,8 +1879,17 @@ impl FilterBar {
                     .max_w(px(val_max_w))
                     .truncate()
                     .whitespace_nowrap()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.foreground)
+                    .font_weight(if is_regex {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::SEMIBOLD
+                    })
+                    .text_color(if is_regex {
+                        theme.primary_soft_foreground
+                    } else {
+                        theme.foreground
+                    })
+                    .when_some(mono, |el, f| el.font_family(f))
                     .child(primary_val),
             )
             .when_some(extra_count, |el, extra| {
@@ -1229,10 +1917,22 @@ impl FilterBar {
                         field_label,
                         operator_label: tip_op,
                         values,
+                        monospace: is_regex,
                     })
                     .into()
                 })
             });
+
+        let chip_border = if is_regex {
+            theme.ring.opacity(0.45)
+        } else {
+            theme.border
+        };
+        let sep_color = if is_regex {
+            theme.ring.opacity(0.28)
+        } else {
+            theme.border
+        };
 
         div()
             .id(("clause", idx))
@@ -1244,7 +1944,7 @@ impl FilterBar {
             .rounded(theme.radius_md)
             .bg(theme.surface_muted)
             .border_1()
-            .border_color(theme.border)
+            .border_color(chip_border)
             .overflow_hidden()
             .text_size(px(12.))
             .child(
@@ -1266,7 +1966,7 @@ impl FilterBar {
                             .child(clause.field_label.clone()),
                     ),
             )
-            .child(div().w(px(1.)).h_full().flex_shrink_0().bg(theme.border))
+            .child(div().w(px(1.)).h_full().flex_shrink_0().bg(sep_color))
             .child(
                 div()
                     .id(("clause-op", idx))
@@ -1277,7 +1977,11 @@ impl FilterBar {
                     .flex()
                     .items_center()
                     .cursor_pointer()
-                    .text_color(theme.muted_foreground)
+                    .when(is_regex, |el| {
+                        el.font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.primary_soft_foreground)
+                    })
+                    .when(!is_regex, |el| el.text_color(theme.muted_foreground))
                     .hover(move |s| s.bg(hover_bg))
                     .on_click(move |_: &ClickEvent, window, cx| {
                         cx.stop_propagation();
@@ -1285,9 +1989,9 @@ impl FilterBar {
                     })
                     .child(clause.operator.label()),
             )
-            .child(div().w(px(1.)).h_full().flex_shrink_0().bg(theme.border))
+            .child(div().w(px(1.)).h_full().flex_shrink_0().bg(sep_color))
             .child(val_el)
-            .child(div().w(px(1.)).h_full().flex_shrink_0().bg(theme.border))
+            .child(div().w(px(1.)).h_full().flex_shrink_0().bg(sep_color))
             .child(
                 div()
                     .id(("clause-rm", idx))
@@ -1314,6 +2018,8 @@ impl FilterBar {
 
     fn render_draft_chip(
         draft: &FilterDraft,
+        effective_operator: Option<FilterOperator>,
+        via_slash_regex: bool,
         value_label: Option<&ValueLabelFormatter>,
         theme: &Theme,
     ) -> Option<AnyElement> {
@@ -1324,14 +2030,18 @@ impl FilterBar {
                 field_label,
                 operator,
                 ..
-            } => (field_label.clone(), Some(*operator), None),
+            } => (
+                field_label.clone(),
+                Some(effective_operator.unwrap_or(*operator)),
+                None,
+            ),
             FilterDraft::MultiValue {
                 field,
                 field_label,
                 operator,
                 pending,
             } => {
-                let parts = if pending.is_empty() {
+                let parts = if pending.is_empty() || via_slash_regex {
                     None
                 } else {
                     let labels: SmallVec<[SharedString; 4]> = pending
@@ -1340,7 +2050,11 @@ impl FilterBar {
                         .collect();
                     Some(display_value_parts(&labels))
                 };
-                (field_label.clone(), Some(*operator), parts)
+                (
+                    field_label.clone(),
+                    Some(effective_operator.unwrap_or(*operator)),
+                    parts,
+                )
             }
         };
 
@@ -1386,7 +2100,11 @@ impl FilterBar {
                             .h_full()
                             .flex()
                             .items_center()
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(if op == FilterOperator::Regex {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
                             .text_color(theme.primary_soft_foreground)
                             .child(op.label()),
                     )
@@ -1444,21 +2162,44 @@ impl FilterBar {
         focused: bool,
         cursor_visible: bool,
         has_content: bool,
+        effective_operator: Option<FilterOperator>,
         placeholder: SharedString,
         theme: &Theme,
     ) -> impl IntoElement {
+        let is_regex = effective_operator == Some(FilterOperator::Regex);
+        let mono = is_regex.then(|| theme.mono_font_family.clone()).flatten();
+        let active_placeholder: Option<SharedString> = if !has_content {
+            Some(placeholder)
+        } else if effective_operator == Some(FilterOperator::Regex) {
+            Some("e.g. claude.*(sonnet|opus) or neon|gpt-5".into())
+        } else if effective_operator == Some(FilterOperator::Contains) {
+            Some("e.g. neon or claude sonnet".into())
+        } else {
+            None
+        };
+
         if !query.is_empty() {
             div()
+                .min_w_0()
+                .max_w_full()
                 .min_h(px(24.))
                 .flex()
                 .items_center()
-                .whitespace_nowrap()
+                .overflow_hidden()
                 .text_size(px(13.))
                 .text_color(theme.foreground)
-                .child(query)
+                .when_some(mono, |el, f| el.font_family(f))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .whitespace_nowrap()
+                        .child(query),
+                )
                 .when(focused, |el| {
                     el.child(
                         div()
+                            .flex_shrink_0()
                             .w(px(1.5))
                             .h(px(15.))
                             .ml(px(1.))
@@ -1467,46 +2208,92 @@ impl FilterBar {
                 })
         } else if focused {
             div()
+                .min_w_0()
+                .max_w_full()
                 .min_h(px(24.))
                 .flex()
                 .items_center()
                 .gap(px(4.))
+                .overflow_hidden()
                 .child(
                     div()
+                        .flex_shrink_0()
                         .w(px(1.5))
                         .h(px(15.))
                         .when(cursor_visible, |el| el.bg(theme.caret_color())),
                 )
-                .when(!has_content, |el| {
+                .when_some(active_placeholder, |el, ph| {
                     el.child(
                         div()
+                            .min_w_0()
+                            .truncate()
                             .whitespace_nowrap()
                             .text_size(px(13.))
                             .text_color(theme.placeholder)
-                            .child(placeholder),
+                            .child(ph),
                     )
                 })
-        } else if !has_content {
+        } else if let Some(ph) = active_placeholder {
             div()
+                .min_w_0()
+                .max_w_full()
                 .min_h(px(24.))
                 .flex()
                 .items_center()
-                .whitespace_nowrap()
+                .overflow_hidden()
                 .text_size(px(13.))
                 .text_color(theme.placeholder)
-                .child(placeholder)
+                .child(div().min_w_0().truncate().whitespace_nowrap().child(ph))
         } else {
             div().w(px(4.)).h(px(24.))
         }
     }
 
-    fn render_empty_notice(theme: &Theme) -> impl IntoElement {
+    fn render_empty_notice(message: Option<&SharedString>, theme: &Theme) -> impl IntoElement {
+        let text = message
+            .cloned()
+            .unwrap_or_else(|| SharedString::from("No matching values"));
         div()
             .px(px(10.))
             .py(px(8.))
             .text_size(px(12.5))
             .text_color(theme.muted_foreground)
-            .child("No matching values")
+            .child(text)
+    }
+
+    fn render_highlighted_label(
+        label: &SharedString,
+        highlights: &[Range<usize>],
+        monospace: bool,
+        text_color: crate::Hsla,
+        font_weight: FontWeight,
+        theme: &Theme,
+    ) -> AnyElement {
+        let mono = monospace
+            .then(|| theme.mono_font_family.clone())
+            .flatten();
+        let spans = sanitize_highlights(label.as_ref(), highlights);
+        let base = div()
+            .flex_1()
+            .min_w_0()
+            .font_weight(font_weight)
+            .text_color(text_color)
+            .when_some(mono, |el, f| el.font_family(f).text_size(px(12.5)))
+            .truncate()
+            .whitespace_nowrap();
+        if spans.is_empty() {
+            base.child(label.clone()).into_any_element()
+        } else {
+            let hl_style = HighlightStyle {
+                background_color: Some(theme.primary.opacity(0.24)),
+                color: Some(theme.foreground),
+                font_weight: Some(FontWeight::SEMIBOLD),
+                ..Default::default()
+            };
+            let styled = StyledText::new(label.clone())
+                .with_highlights(spans.into_iter().map(|r| (r, hl_style)));
+            base.child(styled).into_any_element()
+        }
     }
 
     fn render_single_facet_row(
@@ -1518,8 +2305,107 @@ impl FilterBar {
     ) -> impl IntoElement + use<> {
         let hover_bg = theme.surface_hover;
         let val = opt.value.clone();
-        let long_label = opt.label.chars().count() > FACET_TOOLTIP_MIN_CHARS;
-        let tip_text = opt.label.clone();
+        let target_op = opt.target_operator;
+        let disabled = opt.disabled;
+
+        let right_text: Option<SharedString> = opt
+            .detail
+            .clone()
+            .or_else(|| opt.count.map(|c| SharedString::from(format_count(c))));
+        let right_color = if opt.warning_detail {
+            theme.warning
+        } else {
+            theme.muted_foreground
+        };
+
+        let (left_el, tip_text): (AnyElement, Option<SharedString>) = if let (
+            Some(prefix),
+            Some(pill),
+        ) = (&opt.action_prefix, &opt.code_pill)
+        {
+            let mono = theme.mono_font_family.clone();
+            let pill_bg = if active {
+                theme.popover.opacity(0.8)
+            } else {
+                theme.surface_muted
+            };
+            let pill_border = if active {
+                theme.ring.opacity(0.35)
+            } else {
+                theme.border
+            };
+            let el = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if active {
+                            theme.primary_soft_foreground
+                        } else {
+                            theme.foreground
+                        })
+                        .child(prefix.clone()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .px(px(6.))
+                        .py(px(1.5))
+                        .rounded(theme.radius_sm)
+                        .bg(pill_bg)
+                        .border_1()
+                        .border_color(pill_border)
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(theme.foreground)
+                        .when_some(mono, |d, f| d.font_family(f))
+                        .truncate()
+                        .whitespace_nowrap()
+                        .child(pill.clone()),
+                )
+                .into_any_element();
+            let tip = (pill.chars().count() > PILL_TOOLTIP_MIN_CHARS).then(|| pill.clone());
+            (el, tip)
+        } else {
+            let fg = if disabled {
+                theme.muted_foreground
+            } else if active {
+                theme.primary_soft_foreground
+            } else {
+                theme.foreground
+            };
+            let weight = if disabled {
+                FontWeight::NORMAL
+            } else if active {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::MEDIUM
+            };
+            let el = Self::render_highlighted_label(
+                &opt.label,
+                &opt.highlights,
+                opt.monospace,
+                fg,
+                weight,
+                theme,
+            );
+            let tip =
+                (opt.label.chars().count() > FACET_TOOLTIP_MIN_CHARS).then(|| opt.label.clone());
+            (el, tip)
+        };
+
         div()
             .id(("opt-val", idx))
             .w_full()
@@ -1530,44 +2416,31 @@ impl FilterBar {
             .items_center()
             .justify_between()
             .gap(px(12.))
-            .cursor_pointer()
             .text_size(px(13.))
-            .when(active, |el| el.bg(theme.primary_soft))
-            .when(!active, |el| el.hover(move |s| s.bg(hover_bg)))
-            .when(long_label, |el| {
-                el.tooltip(move |window, cx| Tooltip::text(tip_text.clone(), window, cx))
-            })
-            .on_click(move |_: &ClickEvent, _, cx| {
-                state.update(cx, |s, cx| {
-                    s.commit_single_value(val.clone(), cx);
-                });
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
+            .when(disabled, |el| el.opacity(0.82).cursor_default())
+            .when(!disabled, |el| {
+                el.cursor_pointer()
+                    .when(active, |d| d.bg(theme.primary_soft))
+                    .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
+                    .on_click(move |_: &ClickEvent, _, cx| {
+                        state.update(cx, |s, cx| {
+                            s.commit_single_value_with_op(val.clone(), target_op, cx);
+                        });
                     })
-                    .text_color(if active {
-                        theme.primary_soft_foreground
-                    } else {
-                        theme.foreground
-                    })
-                    .truncate()
-                    .whitespace_nowrap()
-                    .child(opt.label.clone()),
-            )
-            .when_some(opt.count, |el, count| {
+            })
+            .when_some(tip_text, |el, tip| {
+                el.tooltip(move |window, cx| Tooltip::text(tip.clone(), window, cx))
+            })
+            .child(left_el)
+            .when_some(right_text, |el, text| {
                 el.child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(12.))
+                        .whitespace_nowrap()
+                        .text_size(px(11.5))
                         .font_features(tabular_numerals())
-                        .text_color(theme.muted_foreground)
-                        .child(format!("{count}")),
+                        .text_color(right_color)
+                        .child(text),
                 )
             })
     }
@@ -1606,6 +2479,25 @@ impl FilterBar {
                 el.bg(theme.surface).border_color(theme.input_border)
             });
 
+        let fg = if active {
+            theme.primary_soft_foreground
+        } else {
+            theme.foreground
+        };
+        let weight = if checked || active {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        };
+        let label_el = Self::render_highlighted_label(
+            &opt.label,
+            &opt.highlights,
+            opt.monospace,
+            fg,
+            weight,
+            theme,
+        );
+
         div()
             .id(("opt-mval", idx))
             .w_full()
@@ -1636,56 +2528,242 @@ impl FilterBar {
                     .items_center()
                     .gap(px(8.))
                     .child(checkbox_box)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .font_weight(if checked || active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(if active {
-                                theme.primary_soft_foreground
-                            } else {
-                                theme.foreground
-                            })
-                            .truncate()
-                            .whitespace_nowrap()
-                            .child(opt.label.clone()),
-                    ),
+                    .child(label_el),
             )
             .when_some(opt.count, |el, count| {
                 el.child(
                     div()
                         .flex_shrink_0()
+                        .whitespace_nowrap()
                         .text_size(px(12.))
                         .font_features(tabular_numerals())
                         .text_color(theme.muted_foreground)
-                        .child(format!("{count}")),
+                        .child(format_count(count)),
                 )
             })
+    }
+
+    fn render_footer_hints(segments: &[FilterHintSegment], theme: &Theme) -> AnyElement {
+        let mono = theme.mono_font_family.clone();
+        let mut row = div()
+            .mt(px(4.))
+            .pt(px(6.))
+            .px(px(8.))
+            .pb(px(2.))
+            .border_t_1()
+            .border_color(theme.border)
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(3.))
+            .text_size(px(11.5))
+            .text_color(theme.muted_foreground);
+        for seg in segments {
+            match seg {
+                FilterHintSegment::Text(text) => {
+                    row = row.child(div().child(text.clone()));
+                }
+                FilterHintSegment::Code(code) => {
+                    row = row.child(
+                        div()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(theme.surface_muted)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_size(px(11.))
+                            .line_height(px(14.))
+                            .text_color(theme.foreground)
+                            .when_some(mono.clone(), |d, f| d.font_family(f))
+                            .child(code.clone()),
+                    );
+                }
+            }
+        }
+        row.into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
     fn render_popover(
         &self,
         draft: &FilterDraft,
+        effective_operator: Option<FilterOperator>,
+        via_slash_regex: bool,
+        preview_tab: FilterPreviewTab,
         highlighted: usize,
         field_options: &[FilterFieldDef],
         operator_options: &[FilterOperator],
-        facet_options: &Rc<[FilterFacetOption]>,
+        facet_response: &Rc<FilterFacetResponse>,
         scroll_handle: &UniformListScrollHandle,
         theme: &std::sync::Arc<Theme>,
     ) -> AnyElement {
         let hover_bg = theme.surface_hover;
         let state_out = self.state.clone();
+        let is_multi_mode =
+            matches!(draft, FilterDraft::MultiValue { .. }) && !via_slash_regex;
+        let is_preview = facet_response.preview.is_some()
+            || effective_operator.is_some_and(FilterOperator::is_pattern);
+        let facet_options = &facet_response.options;
+        let active_facet = active_facet_index(facet_options, highlighted);
 
-        let header_hint: Option<&'static str> = match draft {
-            FilterDraft::Field => Some("Filter by field"),
-            FilterDraft::Operator { .. } => Some("Choose operator"),
-            FilterDraft::SingleValue { .. } => None,
-            FilterDraft::MultiValue { .. } => Some("Choose any values, then Enter"),
+        let preview_header: Option<AnyElement> = facet_response.preview.as_ref().map(|summary| {
+            let state_m = self.state.clone();
+            let state_u = self.state.clone();
+            let matched_active = preview_tab == FilterPreviewTab::Matched;
+            let unmatched_active = preview_tab == FilterPreviewTab::Unmatched;
+            let matched_lbl = match summary.matched_count {
+                Some(n) => format!("Matched ({})", format_count(n)),
+                None => "Matched".to_string(),
+            };
+            let unmatched_lbl = match summary.unmatched_count {
+                Some(n) => format!("Unmatched ({})", format_count(n)),
+                None => "Unmatched".to_string(),
+            };
+            div()
+                .pb(px(6.))
+                .mb(px(4.))
+                .px(px(4.))
+                .border_b_1()
+                .border_color(theme.border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .id("preview-tab-matched")
+                                .px(px(9.))
+                                .py(px(3.))
+                                .rounded(theme.radius_md)
+                                .border_1()
+                                .text_size(px(12.))
+                                .font_features(tabular_numerals())
+                                .cursor_pointer()
+                                .when(matched_active, |el| {
+                                    el.bg(theme.primary_soft)
+                                        .border_color(theme.ring.opacity(0.55))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.primary_soft_foreground)
+                                })
+                                .when(!matched_active, |el| {
+                                    el.border_color(crate::transparent_black())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.muted_foreground)
+                                        .hover(move |s| s.bg(hover_bg))
+                                })
+                                .on_click(move |_: &ClickEvent, _, cx| {
+                                    state_m.update(cx, |s, cx| {
+                                        s.set_preview_tab(FilterPreviewTab::Matched, cx);
+                                    });
+                                })
+                                .child(matched_lbl),
+                        )
+                        .child(
+                            div()
+                                .id("preview-tab-unmatched")
+                                .px(px(9.))
+                                .py(px(3.))
+                                .rounded(theme.radius_md)
+                                .border_1()
+                                .text_size(px(12.))
+                                .font_features(tabular_numerals())
+                                .cursor_pointer()
+                                .when(unmatched_active, |el| {
+                                    el.bg(theme.primary_soft)
+                                        .border_color(theme.ring.opacity(0.55))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.primary_soft_foreground)
+                                })
+                                .when(!unmatched_active, |el| {
+                                    el.border_color(crate::transparent_black())
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(theme.muted_foreground)
+                                        .hover(move |s| s.bg(hover_bg))
+                                })
+                                .on_click(move |_: &ClickEvent, _, cx| {
+                                    state_u.update(cx, |s, cx| {
+                                        s.set_preview_tab(FilterPreviewTab::Unmatched, cx);
+                                    });
+                                })
+                                .child(unmatched_lbl),
+                        ),
+                )
+                .when(facet_response.loading, |el| {
+                    el.child(Spinner::new().size(IconSize::Xs))
+                })
+                .into_any_element()
+        });
+
+        let header_row: Option<AnyElement> = if preview_header.is_some() {
+            preview_header
+        } else if is_multi_mode {
+            let select_all = facet_response.select_all_values.clone();
+            let state_all = self.state.clone();
+            Some(
+                div()
+                    .px(px(10.))
+                    .pt(px(4.))
+                    .pb(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.muted_foreground)
+                            .child("Choose any values, then Enter"),
+                    )
+                    .when(!select_all.is_empty(), |el| {
+                        let count = select_all.len();
+                        el.child(
+                            div()
+                                .id("multi-select-all")
+                                .flex_shrink_0()
+                                .px(px(6.))
+                                .py(px(1.5))
+                                .rounded(theme.radius_sm)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme.primary)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(hover_bg))
+                                .on_click(move |_: &ClickEvent, _, cx| {
+                                    state_all.update(cx, |s, cx| {
+                                        s.select_all_multi(select_all.clone(), cx);
+                                    });
+                                })
+                                .child(format!("Select all {}", format_count(count))),
+                        )
+                    })
+                    .into_any_element(),
+            )
+        } else {
+            let hint: Option<SharedString> = match draft {
+                FilterDraft::Field => Some("Filter by field".into()),
+                FilterDraft::Operator { .. } => Some("Choose operator".into()),
+                FilterDraft::SingleValue { .. } | FilterDraft::MultiValue { .. } => {
+                    facet_response.header.clone()
+                }
+            };
+            hint.map(|h| {
+                div()
+                    .px(px(10.))
+                    .pt(px(4.))
+                    .pb(px(6.))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.muted_foreground)
+                    .child(h)
+                    .into_any_element()
+            })
         };
 
         let list_body: AnyElement = match draft {
@@ -1761,6 +2839,7 @@ impl FilterBar {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(12.))
                             .cursor_pointer()
                             .text_size(px(13.))
                             .when(active, |el| el.bg(theme.primary_soft))
@@ -1782,38 +2861,61 @@ impl FilterBar {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(theme.muted_foreground)
-                                    .child(if op.is_multi() { "multi" } else { "single" }),
+                                    .child(op.description()),
                             ),
                     );
                 }
                 list.into_any_element()
             }
-            FilterDraft::SingleValue { .. } => {
+            FilterDraft::SingleValue { .. } | FilterDraft::MultiValue { .. }
+                if facet_response.error.is_some() =>
+            {
+                let err = facet_response.error.clone().unwrap_or_default();
+                div()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(theme.radius_md)
+                    .bg(theme.destructive_soft)
+                    .border_1()
+                    .border_color(theme.destructive.opacity(0.35))
+                    .text_size(px(12.5))
+                    .text_color(theme.destructive)
+                    .child(err)
+                    .into_any_element()
+            }
+            FilterDraft::MultiValue { pending, .. } if is_multi_mode => {
                 if facet_options.is_empty() {
-                    Self::render_empty_notice(theme).into_any_element()
+                    Self::render_empty_notice(facet_response.empty_message.as_ref(), theme)
+                        .into_any_element()
                 } else if facet_options.len() <= 10 {
                     let mut list = div().flex().flex_col().gap(px(2.));
                     for (idx, opt) in facet_options.iter().enumerate() {
-                        list = list.child(Self::render_single_facet_row(
+                        let checked = pending.iter().any(|v| v == &opt.value);
+                        list = list.child(Self::render_multi_facet_row(
                             idx,
                             opt,
-                            idx == highlighted,
+                            active_facet == Some(idx),
+                            checked,
                             self.state.clone(),
                             theme,
                         ));
                     }
                     list.into_any_element()
                 } else {
-                    let options = facet_options.clone();
+                    let options: Rc<[FilterFacetOption]> = Rc::from(facet_options.as_slice());
+                    let pending_rc: Rc<[SharedString]> = Rc::from(pending.as_slice());
                     let state = self.state.clone();
                     let theme_cloned = theme.clone();
-                    uniform_list("filter-single-vlist", options.len(), move |range, _, _| {
+                    uniform_list("filter-multi-vlist", options.len(), move |range, _, _| {
                         range
                             .map(|idx| {
-                                Self::render_single_facet_row(
+                                let opt = &options[idx];
+                                let checked = pending_rc.iter().any(|v| v == &opt.value);
+                                Self::render_multi_facet_row(
                                     idx,
-                                    &options[idx],
-                                    idx == highlighted,
+                                    opt,
+                                    active_facet == Some(idx),
+                                    checked,
                                     state.clone(),
                                     &theme_cloned,
                                 )
@@ -1827,38 +2929,33 @@ impl FilterBar {
                     .into_any_element()
                 }
             }
-            FilterDraft::MultiValue { pending, .. } => {
+            FilterDraft::SingleValue { .. } | FilterDraft::MultiValue { .. } => {
                 if facet_options.is_empty() {
-                    Self::render_empty_notice(theme).into_any_element()
+                    Self::render_empty_notice(facet_response.empty_message.as_ref(), theme)
+                        .into_any_element()
                 } else if facet_options.len() <= 10 {
                     let mut list = div().flex().flex_col().gap(px(2.));
                     for (idx, opt) in facet_options.iter().enumerate() {
-                        let checked = pending.iter().any(|v| v == &opt.value);
-                        list = list.child(Self::render_multi_facet_row(
+                        list = list.child(Self::render_single_facet_row(
                             idx,
                             opt,
-                            idx == highlighted,
-                            checked,
+                            active_facet == Some(idx),
                             self.state.clone(),
                             theme,
                         ));
                     }
                     list.into_any_element()
                 } else {
-                    let options = facet_options.clone();
-                    let pending_rc: Rc<[SharedString]> = Rc::from(pending.as_slice());
+                    let options: Rc<[FilterFacetOption]> = Rc::from(facet_options.as_slice());
                     let state = self.state.clone();
                     let theme_cloned = theme.clone();
-                    uniform_list("filter-multi-vlist", options.len(), move |range, _, _| {
+                    uniform_list("filter-single-vlist", options.len(), move |range, _, _| {
                         range
                             .map(|idx| {
-                                let opt = &options[idx];
-                                let checked = pending_rc.iter().any(|v| v == &opt.value);
-                                Self::render_multi_facet_row(
+                                Self::render_single_facet_row(
                                     idx,
-                                    opt,
-                                    idx == highlighted,
-                                    checked,
+                                    &options[idx],
+                                    active_facet == Some(idx),
                                     state.clone(),
                                     &theme_cloned,
                                 )
@@ -1875,7 +2972,7 @@ impl FilterBar {
         };
 
         let multi_footer = match draft {
-            FilterDraft::MultiValue { pending, .. } if !pending.is_empty() => {
+            FilterDraft::MultiValue { pending, .. } if is_multi_mode && !pending.is_empty() => {
                 let state_commit = self.state.clone();
                 let state_clear = self.state.clone();
                 Some(
@@ -1938,11 +3035,23 @@ impl FilterBar {
             _ => None,
         };
 
+        let hint_footer = facet_response
+            .footer
+            .as_deref()
+            .filter(|segs| !segs.is_empty())
+            .map(|segs| Self::render_footer_hints(segs, theme));
+
+        let (min_w, max_w) = if is_preview {
+            (px(360.), px(520.))
+        } else {
+            (px(300.), px(480.))
+        };
+
         let popover = div()
             .id((self.id.clone(), "filter-popover"))
             .occlude()
-            .min_w(px(280.))
-            .max_w(px(440.))
+            .min_w(min_w)
+            .max_w(max_w)
             .mt(px(6.))
             .p(px(6.))
             .rounded(theme.radius_xl)
@@ -1957,20 +3066,10 @@ impl FilterBar {
             .on_mouse_down_out(move |_, _, cx| {
                 state_out.update(cx, |s, cx| s.close_menu(cx));
             })
-            .when_some(header_hint, |el, hint| {
-                el.child(
-                    div()
-                        .px(px(10.))
-                        .pt(px(4.))
-                        .pb(px(6.))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.muted_foreground)
-                        .child(hint),
-                )
-            })
+            .when_some(header_row, |el, header| el.child(header))
             .child(list_body)
             .when_some(multi_footer, |el, footer| el.child(footer))
+            .when_some(hint_footer, |el, footer| el.child(footer))
             .with_animation(
                 (self.id.clone(), "filter-pop-enter"),
                 Animation::new(ANIM_FAST).with_easing(ease_out_quint()),
@@ -1999,6 +3098,9 @@ impl RenderOnce for FilterBar {
         let (
             clauses,
             draft,
+            effective_operator,
+            via_slash_regex,
+            preview_tab,
             query,
             open,
             highlighted,
@@ -2010,13 +3112,18 @@ impl RenderOnce for FilterBar {
             has_content,
             field_options,
             operator_options,
-            facet_options,
+            facet_response,
             needs_blink_sync,
             cursor_visible,
         ) = {
             let snap = self.state.read(cx);
             let clauses = snap.clauses.clone();
             let draft = snap.draft.clone();
+            let (effective_operator, via_slash_regex) = snap
+                .effective_value_context()
+                .map(|(_, op, _, slash, _)| (Some(op), slash))
+                .unwrap_or((None, false));
+            let preview_tab = snap.preview_tab;
             let query = snap.query.clone();
             let open = snap.open;
             let highlighted = snap.highlighted;
@@ -2042,14 +3149,15 @@ impl RenderOnce for FilterBar {
             } else {
                 Vec::new()
             };
-            let facet_options: Rc<[FilterFacetOption]> = if open {
+            let facet_response: Rc<FilterFacetResponse> = if open {
                 match &draft {
-                    FilterDraft::SingleValue { field, .. }
-                    | FilterDraft::MultiValue { field, .. } => snap.matching_facets(field.as_ref()),
-                    _ => Rc::from([]),
+                    FilterDraft::SingleValue { .. } | FilterDraft::MultiValue { .. } => {
+                        snap.matching_facet_response()
+                    }
+                    _ => Rc::new(FilterFacetResponse::default()),
                 }
             } else {
-                Rc::from([])
+                Rc::new(FilterFacetResponse::default())
             };
             let should_blink = focused && window.is_window_active() && !cx.reduce_motion();
             let needs_blink_sync = snap.blink.needs_sync(should_blink, window);
@@ -2057,6 +3165,9 @@ impl RenderOnce for FilterBar {
             (
                 clauses,
                 draft,
+                effective_operator,
+                via_slash_regex,
+                preview_tab,
                 query,
                 open,
                 highlighted,
@@ -2068,7 +3179,7 @@ impl RenderOnce for FilterBar {
                 has_content,
                 field_options,
                 operator_options,
-                facet_options,
+                facet_response,
                 needs_blink_sync,
                 cursor_visible,
             )
@@ -2094,7 +3205,10 @@ impl RenderOnce for FilterBar {
         };
 
         let hover_bg = theme.surface_hover;
-        let border_color = if focused || open {
+        let has_error = open && facet_response.error.is_some();
+        let border_color = if has_error {
+            theme.destructive
+        } else if focused || open {
             theme.ring
         } else {
             theme.input_border
@@ -2116,7 +3230,13 @@ impl RenderOnce for FilterBar {
                 &theme,
             ));
         }
-        if let Some(draft_chip) = Self::render_draft_chip(&draft, value_label.as_ref(), &theme) {
+        if let Some(draft_chip) = Self::render_draft_chip(
+            &draft,
+            effective_operator,
+            via_slash_regex,
+            value_label.as_ref(),
+            &theme,
+        ) {
             tokens_row = tokens_row.child(draft_chip);
         }
         tokens_row = tokens_row.child(Self::render_inline_input(
@@ -2124,6 +3244,7 @@ impl RenderOnce for FilterBar {
             focused,
             cursor_visible,
             has_content,
+            effective_operator,
             placeholder,
             &theme,
         ));
@@ -2200,10 +3321,13 @@ impl RenderOnce for FilterBar {
         let popover = open.then(|| {
             self.render_popover(
                 &draft,
+                effective_operator,
+                via_slash_regex,
+                preview_tab,
                 highlighted,
                 &field_options,
                 &operator_options,
-                &facet_options,
+                &facet_response,
                 &scroll_handle,
                 &theme,
             )
@@ -2443,6 +3567,196 @@ mod tests {
                     assert_eq!(facets[0].label.as_ref(), "cursor-workstation · Alex Chen");
                     s.close_menu(cx);
                     assert_eq!(s.clauses()[0].values.as_slice(), &[uuid_a.clone(), uuid_b.clone()]);
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+    }
+
+    #[test]
+    fn slash_regex_and_pattern_clause_matching_work() {
+        assert_eq!(parse_slash_regex("/neon/"), Some("neon"));
+        assert_eq!(parse_slash_regex(" /claude.*(sonnet|opus)/i "), Some("claude.*(sonnet|opus)"));
+        assert_eq!(parse_slash_regex("google/gemini-4-neon"), None);
+        assert_eq!(parse_slash_regex("//"), None);
+        assert_eq!(parse_slash_regex("/   /"), None);
+        assert_eq!(parse_slash_regex("/unclosed"), None);
+
+        // Sanitize merges overlaps and rejects non-boundary UTF-8 indices without panicking.
+        let utf8 = "αβγ-neon";
+        assert_eq!(sanitize_highlights(utf8, &[0..1, 0..2, 6..11, 8..100]), vec![0..2, 6..11]);
+
+        let contains = FilterClause {
+            field: "model".into(),
+            field_label: "Model".into(),
+            operator: FilterOperator::Contains,
+            values: smallvec::smallvec!["claude sonnet".into()],
+        };
+        assert!(contains.matches_value("claude-4-sonnet"));
+        assert!(contains.matches_value("claude-sonnet-4"));
+        assert!(!contains.matches_value("claude-4-opus"));
+
+        let regex_clause = FilterClause {
+            field: "model".into(),
+            field_label: "Model".into(),
+            operator: FilterOperator::Regex,
+            values: smallvec::smallvec!["neon|opus".into()],
+        };
+        assert!(regex_clause.matches_value("google/gemini-4-NEON"));
+        assert!(regex_clause.matches_value("claude-opus-5.5"));
+        assert!(!regex_clause.matches_value("gpt-6.2-astra"));
+    }
+
+    #[crate::test]
+    fn slash_regex_preview_tabs_validation_and_edit_roundtrip(cx: &mut TestAppContext) {
+        cx.update(crate::components::init_components);
+        let window = cx.open_window(size(px(720.), px(480.)), move |_, cx| {
+            struct Host(Entity<FilterBarState>);
+            impl crate::Render for Host {
+                fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                    div().w(px(620.)).child(filter_bar("fb-pattern", &self.0))
+                }
+            }
+            let filter = cx.new(|cx| {
+                FilterBarState::new(
+                    vec![FilterFieldDef::new("model", "Model").operators([
+                        FilterOperator::Eq,
+                        FilterOperator::OneOf,
+                        FilterOperator::Contains,
+                        FilterOperator::Regex,
+                    ])],
+                    |_, _, _| Vec::new(),
+                    cx,
+                )
+                .unique_fields(true)
+                .facet_query_provider(|req| {
+                    let models = ["gemini-4-neon", "google/gemini-4-neon", "claude-opus-5.5"];
+                    if req.operator == FilterOperator::Regex {
+                        if req.query.contains('[') && !req.query.contains(']') {
+                            return FilterFacetResponse {
+                                error: Some("Invalid regex: unclosed character class".into()),
+                                ..Default::default()
+                            };
+                        }
+                        let re = regex::Regex::new(&format!("(?i:{})", req.query)).ok();
+                        let (matched, unmatched): (Vec<&str>, Vec<&str>) = models
+                            .into_iter()
+                            .partition(|m| re.as_ref().is_some_and(|r| r.is_match(m)));
+                        let mut options = vec![
+                            FilterFacetOption::new(req.query.to_string(), None)
+                                .action_pill("Match regex", format!("/{}/", req.query))
+                                .detail(format!("{} matches", matched.len()))
+                                .warning_detail(matched.is_empty())
+                                .target_operator(FilterOperator::Regex),
+                        ];
+                        match req.preview_tab {
+                            FilterPreviewTab::Matched => {
+                                for m in &matched {
+                                    options.push(
+                                        FilterFacetOption::new(*m, Some(10))
+                                            .monospace(true)
+                                            .target_operator(FilterOperator::Eq),
+                                    );
+                                }
+                            }
+                            FilterPreviewTab::Unmatched => {
+                                for m in &unmatched {
+                                    options.push(
+                                        FilterFacetOption::new(*m, Some(5))
+                                            .monospace(true)
+                                            .disabled(true),
+                                    );
+                                }
+                            }
+                        }
+                        return FilterFacetResponse {
+                            options,
+                            preview: Some(FilterPreviewSummary {
+                                matched_count: Some(matched.len()),
+                                unmatched_count: Some(unmatched.len()),
+                            }),
+                            footer: Some(vec![
+                                FilterHintSegment::text("RE2 regex · use "),
+                                FilterHintSegment::code("(?-i)"),
+                                FilterHintSegment::text(" for exact case"),
+                            ]),
+                            ..Default::default()
+                        };
+                    }
+                    FilterFacetResponse {
+                        options: models
+                            .into_iter()
+                            .map(|m| FilterFacetOption::new(m, Some(10)))
+                            .collect(),
+                        ..Default::default()
+                    }
+                })
+            });
+            Host(filter)
+        });
+        cx.run_until_parked();
+
+        // 1. Typing invalid `/[unclosed/` in Eq mode blocks Enter commit.
+        window
+            .update(cx, |host, window, cx| {
+                host.0.update(cx, |s, cx| {
+                    s.open_field_value("model", FilterOperator::Eq, "/[unclosed/", window, cx);
+                    let resp = s.matching_facet_response();
+                    assert!(resp.error.is_some());
+                    s.commit_step(cx);
+                    assert!(s.clauses().is_empty());
+                });
+            })
+            .unwrap();
+
+        // 2. Typing valid `/neon/` in Eq mode switches to Regex preview, skips disabled Unmatched
+        //    rows during keyboard nav, and commits `Model ~ /neon/` on Enter.
+        window
+            .update(cx, |host, window, cx| {
+                host.0.update(cx, |s, cx| {
+                    s.open_field_value("model", FilterOperator::Eq, "/neon/", window, cx);
+                    assert_eq!(
+                        s.effective_value_context().map(|(_, op, q, slash, _)| (op, q.to_owned(), slash)),
+                        Some((FilterOperator::Regex, "neon".into(), true))
+                    );
+                    let resp = s.matching_facet_response();
+                    assert_eq!(resp.preview.as_ref().and_then(|p| p.matched_count), Some(2));
+                    assert_eq!(resp.preview.as_ref().and_then(|p| p.unmatched_count), Some(1));
+                    // Switch to Unmatched tab: row 1 is disabled, so moving down wraps back to 0!
+                    s.set_preview_tab(FilterPreviewTab::Unmatched, cx);
+                    s.move_highlight(1);
+                    assert_eq!(s.highlighted, 0);
+                    s.commit_step(cx);
+                    assert_eq!(s.clauses().len(), 1);
+                    assert_eq!(s.clauses()[0].operator, FilterOperator::Regex);
+                    assert_eq!(s.clauses()[0].values.as_slice(), &[SharedString::from("neon")]);
+                });
+            })
+            .unwrap();
+
+        // 3. Editing existing Regex chip pre-fills query; switching operator to OneOf does NOT
+        //    carry the regex string as a checked literal value; unique_fields replaces in place.
+        window
+            .update(cx, |host, window, cx| {
+                host.0.update(cx, |s, cx| {
+                    s.edit_clause_value(0, window, cx);
+                    assert_eq!(s.query, "neon");
+                    s.close_menu(cx);
+
+                    s.edit_clause_operator(0, window, cx);
+                    s.choose_operator(FilterOperator::OneOf, cx);
+                    match &s.draft {
+                        FilterDraft::MultiValue { pending, .. } => assert!(pending.is_empty()),
+                        other => panic!("expected MultiValue draft, got {other:?}"),
+                    }
+                    s.close_menu(cx);
+
+                    // Unique fields: committing a new Model clause replaces the existing one.
+                    s.open_field_value("model", FilterOperator::Contains, "opus", window, cx);
+                    s.commit_single_value_with_op("opus".into(), Some(FilterOperator::Contains), cx);
+                    assert_eq!(s.clauses().len(), 1);
+                    assert_eq!(s.clauses()[0].operator, FilterOperator::Contains);
+                    assert_eq!(s.clauses()[0].values.as_slice(), &[SharedString::from("opus")]);
                 });
             })
             .unwrap();
