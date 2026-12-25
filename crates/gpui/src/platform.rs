@@ -3984,6 +3984,38 @@ impl Image {
     pub fn bytes(&self) -> &[u8] {
         self.bytes.as_slice()
     }
+
+    /// Encode this image as PNG bytes (returning a clone of the bytes when already PNG).
+    /// Returns `None` for non-raster formats such as SVG or unreadable image data.
+    pub fn to_png_bytes(&self) -> Option<Vec<u8>> {
+        if self.format == ImageFormat::Png {
+            return Some(self.bytes.clone());
+        }
+        let img_format = match self.format {
+            ImageFormat::Png => unreachable!(),
+            ImageFormat::Jpeg => image::ImageFormat::Jpeg,
+            ImageFormat::Webp => image::ImageFormat::WebP,
+            ImageFormat::Gif => image::ImageFormat::Gif,
+            ImageFormat::Bmp => image::ImageFormat::Bmp,
+            ImageFormat::Tiff => image::ImageFormat::Tiff,
+            ImageFormat::Ico => image::ImageFormat::Ico,
+            ImageFormat::Pnm => image::ImageFormat::Pnm,
+            ImageFormat::Svg => return None,
+        };
+        let mut decoder = image::ImageReader::with_format(Cursor::new(&self.bytes), img_format)
+            .into_decoder()
+            .ok()?;
+        let orientation = image::ImageDecoder::orientation(&mut decoder).ok();
+        let mut decoded = DynamicImage::from_decoder(decoder).ok()?;
+        if let Some(orientation) = orientation {
+            decoded.apply_orientation(orientation);
+        }
+        let mut png = Vec::new();
+        decoded
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .ok()?;
+        Some(png)
+    }
 }
 
 /// A clipboard item that should be copied to the clipboard
@@ -4476,5 +4508,27 @@ mod tests {
     #[test]
     fn test_window_button_layout_parse_all_invalid() {
         assert!(WindowButtonLayout::parse("asdfghjkl").is_err());
+    }
+
+    #[test]
+    fn test_image_to_png_bytes() {
+        let mut jpeg = Vec::new();
+        image::RgbImage::from_pixel(2, 2, image::Rgb([12, 34, 56]))
+            .write_to(&mut Cursor::new(&mut jpeg), image::ImageFormat::Jpeg)
+            .unwrap();
+        let converted = Image::from_bytes(ImageFormat::Jpeg, jpeg)
+            .to_png_bytes()
+            .expect("JPEG converts to PNG");
+        assert!(converted.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        assert_eq!(
+            Image::from_bytes(ImageFormat::Png, converted.clone()).to_png_bytes(),
+            Some(converted)
+        );
+
+        assert_eq!(
+            Image::from_bytes(ImageFormat::Svg, b"<svg/>".to_vec()).to_png_bytes(),
+            None
+        );
     }
 }

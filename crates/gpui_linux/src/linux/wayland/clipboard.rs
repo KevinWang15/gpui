@@ -174,19 +174,68 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
-    pub fn send(&self, _mime_type: String, fd: OwnedFd) {
-        if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
-            self.send_bytes(fd, text.as_bytes().to_owned());
+    pub fn offered_mime_types(item: &ClipboardItem) -> Vec<&'static str> {
+        let mut types = Vec::new();
+        if item.text().is_some() {
+            types.extend_from_slice(&TEXT_MIME_TYPES);
+        }
+        for entry in item.entries() {
+            if let ClipboardEntry::Image(image) = entry {
+                let native = image.format.mime_type();
+                if !types.contains(&native) {
+                    types.push(native);
+                }
+                if image.format != ImageFormat::Png && image.format != ImageFormat::Svg {
+                    let png = ImageFormat::Png.mime_type();
+                    if !types.contains(&png) {
+                        types.push(png);
+                    }
+                }
+            }
+        }
+        types
+    }
+
+    pub fn payload_for_mime(item: &ClipboardItem, mime_type: &str) -> Option<Vec<u8>> {
+        if TEXT_MIME_TYPES.contains(&mime_type) {
+            return item.text().map(String::into_bytes);
+        }
+        for entry in item.entries() {
+            if let ClipboardEntry::Image(image) = entry {
+                if image.format.mime_type() == mime_type {
+                    return Some(image.bytes.clone());
+                }
+            }
+        }
+        if mime_type == ImageFormat::Png.mime_type() {
+            for entry in item.entries() {
+                if let ClipboardEntry::Image(image) = entry
+                    && let Some(png) = image.to_png_bytes()
+                {
+                    return Some(png);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn send(&self, mime_type: String, fd: OwnedFd) {
+        if let Some(bytes) = self
+            .contents
+            .as_ref()
+            .and_then(|contents| Self::payload_for_mime(contents, &mime_type))
+        {
+            self.send_bytes(fd, bytes);
         }
     }
 
-    pub fn send_primary(&self, _mime_type: String, fd: OwnedFd) {
-        if let Some(text) = self
+    pub fn send_primary(&self, mime_type: String, fd: OwnedFd) {
+        if let Some(bytes) = self
             .primary_contents
             .as_ref()
-            .and_then(|contents| contents.text())
+            .and_then(|contents| Self::payload_for_mime(contents, &mime_type))
         {
-            self.send_bytes(fd, text.as_bytes().to_owned());
+            self.send_bytes(fd, bytes);
         }
     }
 
@@ -227,6 +276,17 @@ impl Clipboard {
     }
 
     pub fn send_bytes(&self, fd: OwnedFd, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        // Wayland receivers typically pass a blocking pipe fd; mark it non-blocking
+        // so streaming multi-megabyte images cannot stall the UI event loop.
+        unsafe {
+            let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
         let mut written = 0;
         self.loop_handle
             .insert_source(
@@ -239,6 +299,7 @@ impl Clipboard {
                     let file = unsafe { file.get_mut() };
                     loop {
                         match file.write(&bytes[written..]) {
+                            Ok(0) => break Ok(PostAction::Remove),
                             Ok(n) if written + n == bytes.len() => {
                                 written += n;
                                 break Ok(PostAction::Remove);
@@ -253,5 +314,72 @@ impl Clipboard {
                 },
             )
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offered_mime_types_and_payload_support_text_and_images() {
+        let text_item = ClipboardItem::new_string("hello".into());
+        assert_eq!(Clipboard::offered_mime_types(&text_item), TEXT_MIME_TYPES);
+        assert_eq!(
+            Clipboard::payload_for_mime(&text_item, "text/plain;charset=utf-8"),
+            Some(b"hello".to_vec())
+        );
+        assert_eq!(Clipboard::payload_for_mime(&text_item, "image/png"), None);
+
+        let png = Image::from_bytes(
+            ImageFormat::Png,
+            vec![
+                0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49,
+                0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06,
+                0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44,
+                0x41, 0x54, 0x78, 0x9C, 0x62, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0xE5, 0x27,
+                0xDE, 0xFC, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60,
+                0x82,
+            ],
+        );
+        let png_item = ClipboardItem::new_image(&png);
+        assert_eq!(Clipboard::offered_mime_types(&png_item), vec!["image/png"]);
+        assert_eq!(
+            Clipboard::payload_for_mime(&png_item, "image/png"),
+            Some(png.bytes)
+        );
+        assert_eq!(Clipboard::payload_for_mime(&png_item, "text/plain"), None);
+
+        let bmp = Image::from_bytes(
+            ImageFormat::Bmp,
+            vec![
+                // Minimal 1x1 24-bit BMP
+                0x42, 0x4D, 0x3A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00,
+                0x00, 0x28, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+                0x01, 0x00, 0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x10, 0x20, 0x30, 0x00,
+            ],
+        );
+        let bmp_item = ClipboardItem::new_image(&bmp);
+        assert_eq!(
+            Clipboard::offered_mime_types(&bmp_item),
+            vec!["image/bmp", "image/png"]
+        );
+        assert_eq!(
+            Clipboard::payload_for_mime(&bmp_item, "image/bmp"),
+            Some(bmp.bytes)
+        );
+        let converted = Clipboard::payload_for_mime(&bmp_item, "image/png")
+            .expect("BMP should convert to PNG fallback");
+        assert!(converted.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let svg = Image::from_bytes(ImageFormat::Svg, b"<svg/>".to_vec());
+        let svg_item = ClipboardItem::new_image(&svg);
+        assert_eq!(
+            Clipboard::offered_mime_types(&svg_item),
+            vec!["image/svg+xml"]
+        );
+        assert_eq!(Clipboard::payload_for_mime(&svg_item, "image/png"), None);
     }
 }

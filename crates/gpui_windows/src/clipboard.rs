@@ -258,6 +258,7 @@ fn write_image(item: &Image) -> Result<()> {
         ImageFormat::Gif => Some(*CLIPBOARD_GIF_FORMAT),
         ImageFormat::Png => Some(*CLIPBOARD_PNG_FORMAT),
         ImageFormat::Jpeg => Some(*CLIPBOARD_JPG_FORMAT),
+        ImageFormat::Webp => Some(*CLIPBOARD_WEBP_MIME_FORMAT),
         _ => None,
     };
     if let Some(format) = native_format {
@@ -269,7 +270,7 @@ fn write_image(item: &Image) -> Result<()> {
     // SVG can't be rasterized by the image crate, so skip it.
     if item.format != ImageFormat::Svg {
         if native_format != Some(*CLIPBOARD_PNG_FORMAT)
-            && let Some(png_bytes) = convert_to_png(item.bytes(), item.format)
+            && let Some(png_bytes) = item.to_png_bytes()
         {
             set_clipboard_bytes(&png_bytes, *CLIPBOARD_PNG_FORMAT)?;
         }
@@ -367,19 +368,6 @@ fn convert_to_dib(bytes: &[u8], format: ImageFormat) -> Option<Vec<u8>> {
         .ok()?;
     // Strip the 14-byte BITMAPFILEHEADER so CF_DIB starts at BITMAPINFOHEADER.
     (bmp.len() > 14).then(|| bmp[14..].to_vec())
-}
-
-fn convert_to_png(bytes: &[u8], format: ImageFormat) -> Option<Vec<u8>> {
-    let img_format = gpui_to_image_format(format)?;
-    let image = image::load_from_memory_with_format(bytes, img_format)
-        .map_err(|e| log::warn!("Failed to decode image for PNG conversion: {e}"))
-        .ok()?;
-    let mut buf = Vec::new();
-    image
-        .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
-        .map_err(|e| log::warn!("Failed to encode PNG: {e}"))
-        .ok()?;
-    Some(buf)
 }
 
 fn read_string() -> Option<ClipboardEntry> {

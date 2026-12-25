@@ -19,7 +19,6 @@
 // https://freedesktop.org/wiki/ClipboardManager/
 
 use std::{
-    borrow::Cow,
     cell::RefCell,
     collections::{HashMap, hash_map::Entry},
     sync::{
@@ -34,20 +33,20 @@ use std::{
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use x11rb::{
     COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, NONE,
-    connection::Connection,
+    connection::{Connection, RequestConnection as _},
     protocol::{
         Event,
         xproto::{
-            Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, PropMode, Property,
-            PropertyNotifyEvent, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent,
-            SelectionRequestEvent, Time, WindowClass,
+            Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux,
+            EventMask, PropMode, Property, PropertyNotifyEvent, SELECTION_NOTIFY_EVENT,
+            SelectionNotifyEvent, SelectionRequestEvent, Time, Window, WindowClass,
         },
     },
     rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
 };
 
-use gpui::{ClipboardItem, Image, ImageFormat, hash};
+use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
 use strum::IntoEnumIterator;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -103,6 +102,15 @@ thread_local! {
 // `SelectionNotify`. Multiple seconds long.
 const LONG_TIMEOUT_DUR: Duration = Duration::from_millis(4000);
 const SHORT_TIMEOUT_DUR: Duration = Duration::from_millis(10);
+const INCR_TRANSFER_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct IncrTransfer {
+    target: Atom,
+    bytes: Vec<u8>,
+    offset: usize,
+    chunk_size: usize,
+    updated_at: Instant,
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum ManagerHandoverState {
@@ -668,7 +676,11 @@ impl Inner {
         Ok(false)
     }
 
-    fn handle_selection_request(&self, event: SelectionRequestEvent) -> Result<()> {
+    fn handle_selection_request(
+        &self,
+        event: SelectionRequestEvent,
+        incr_transfers: &mut HashMap<(Window, Atom), IncrTransfer>,
+    ) -> Result<()> {
         let selection = match self.kind_of(event.selection) {
             Some(kind) => kind,
             None => {
@@ -679,12 +691,18 @@ impl Inner {
             }
         };
 
+        let dst_property = if event.property == Atom::from(AtomEnum::NONE) {
+            event.target
+        } else {
+            event.property
+        };
+
         let success;
         // we are asked for a list of supported conversion targets
         if event.target == self.atoms.TARGETS {
             log::trace!(
                 "Handling TARGETS, dst property is {}",
-                self.atom_name(event.property)
+                self.atom_name(dst_property)
             );
             let mut targets = Vec::with_capacity(10);
             targets.push(self.atoms.TARGETS);
@@ -698,6 +716,7 @@ impl Inner {
                         // add all equivalent formats to the supported targets
                         targets.push(self.atoms.UTF8_MIME_0);
                         targets.push(self.atoms.UTF8_MIME_1);
+                        targets.push(self.atoms.TEXT_MIME_UNKNOWN);
                     }
                 }
             }
@@ -706,7 +725,7 @@ impl Inner {
                 .change_property32(
                     PropMode::REPLACE,
                     event.requestor,
-                    event.property,
+                    dst_property,
                     // TODO: change to `AtomEnum::ATOM`
                     self.atoms.ATOM,
                     &targets,
@@ -716,21 +735,65 @@ impl Inner {
             success = true;
         } else {
             log::trace!("Handling request for (probably) the clipboard contents.");
+            let lookup_target = if event.target == self.atoms.UTF8_MIME_0
+                || event.target == self.atoms.UTF8_MIME_1
+                || event.target == self.atoms.TEXT_MIME_UNKNOWN
+            {
+                self.atoms.UTF8_STRING
+            } else {
+                event.target
+            };
             let data = self.selection_of(selection).data.read();
             if let Some(data_list) = &*data {
-                success = match data_list.iter().find(|d| d.format == event.target) {
+                success = match data_list.iter().find(|d| d.format == lookup_target) {
                     Some(data) => {
-                        self.server
-                            .conn
-                            .change_property8(
-                                PropMode::REPLACE,
+                        let chunk_size = (self.server.conn.maximum_request_bytes() / 4)
+                            .clamp(64 * 1024, 256 * 1024);
+                        if data.bytes.len() <= chunk_size {
+                            self.server
+                                .conn
+                                .change_property8(
+                                    PropMode::REPLACE,
+                                    event.requestor,
+                                    dst_property,
+                                    event.target,
+                                    &data.bytes,
+                                )
+                                .map_err(into_unknown)?;
+                            self.server.conn.flush().map_err(into_unknown)?;
+                        } else {
+                            // Large payloads (e.g. screenshots) must use ICCCM INCR chunking so
+                            // change_property8 stays well below the X server's max request size.
+                            incr_transfers
+                                .retain(|_, t| t.updated_at.elapsed() < INCR_TRANSFER_TIMEOUT);
+                            let _ = self.server.conn.change_window_attributes(
                                 event.requestor,
-                                event.property,
-                                event.target,
-                                &data.bytes,
-                            )
-                            .map_err(into_unknown)?;
-                        self.server.conn.flush().map_err(into_unknown)?;
+                                &ChangeWindowAttributesAux::new()
+                                    .event_mask(EventMask::PROPERTY_CHANGE),
+                            );
+                            let total_len = u32::try_from(data.bytes.len()).unwrap_or(u32::MAX);
+                            self.server
+                                .conn
+                                .change_property32(
+                                    PropMode::REPLACE,
+                                    event.requestor,
+                                    dst_property,
+                                    self.atoms.INCR,
+                                    &[total_len],
+                                )
+                                .map_err(into_unknown)?;
+                            self.server.conn.flush().map_err(into_unknown)?;
+                            incr_transfers.insert(
+                                (event.requestor, dst_property),
+                                IncrTransfer {
+                                    target: event.target,
+                                    bytes: data.bytes.clone(),
+                                    offset: 0,
+                                    chunk_size,
+                                    updated_at: Instant::now(),
+                                },
+                            );
+                        }
                         true
                     }
                     None => false,
@@ -744,7 +807,7 @@ impl Inner {
         }
         // on failure we notify the requester of it
         let property = if success {
-            event.property
+            dst_property
         } else {
             AtomEnum::NONE.into()
         };
@@ -853,6 +916,7 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
 
     let mut written = false;
     let mut notified = false;
+    let mut incr_transfers: HashMap<(Window, Atom), IncrTransfer> = HashMap::new();
 
     loop {
         match context.server.conn.wait_for_event().map_err(into_unknown)? {
@@ -860,6 +924,45 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                 // This window is being destroyed.
                 log::trace!("Clipboard server window is being destroyed x_x");
                 return Ok(());
+            }
+            Event::PropertyNotify(event) if event.state == Property::DELETE => {
+                let key = (event.window, event.atom);
+                let finished = if let Some(transfer) = incr_transfers.get_mut(&key) {
+                    if transfer.offset >= transfer.bytes.len() {
+                        let _ = context.server.conn.change_property8(
+                            PropMode::REPLACE,
+                            event.window,
+                            event.atom,
+                            transfer.target,
+                            &[],
+                        );
+                        let _ = context.server.conn.flush();
+                        true
+                    } else {
+                        let end = (transfer.offset + transfer.chunk_size).min(transfer.bytes.len());
+                        let chunk = &transfer.bytes[transfer.offset..end];
+                        let ok = context
+                            .server
+                            .conn
+                            .change_property8(
+                                PropMode::REPLACE,
+                                event.window,
+                                event.atom,
+                                transfer.target,
+                                chunk,
+                            )
+                            .and_then(|_| context.server.conn.flush())
+                            .is_ok();
+                        transfer.offset = end;
+                        transfer.updated_at = Instant::now();
+                        !ok
+                    }
+                } else {
+                    false
+                };
+                if finished {
+                    incr_transfers.remove(&key);
+                }
             }
             Event::SelectionClear(event) => {
                 // TODO: check if this works
@@ -889,7 +992,7 @@ fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>>
                 );
                 // Someone is requesting the clipboard content from us.
                 context
-                    .handle_selection_request(event)
+                    .handle_selection_request(event, &mut incr_transfers)
                     .map_err(into_unknown)?;
 
                 // if we are in the progress of saving to the clipboard manager
@@ -981,19 +1084,6 @@ impl Clipboard {
         Ok(Self { inner: ctx })
     }
 
-    pub(crate) fn set_text(
-        &self,
-        message: Cow<'_, str>,
-        selection: ClipboardKind,
-        wait: WaitConfig,
-    ) -> Result<()> {
-        let data = vec![ClipboardData {
-            bytes: message.into_owned().into_bytes(),
-            format: self.inner.atoms.UTF8_STRING,
-        }];
-        self.inner.write(data, selection, wait)
-    }
-
     fn image_format_atom(&self, format: ImageFormat) -> Atom {
         match format {
             ImageFormat::Png => self.inner.atoms.PNG__MIME,
@@ -1008,18 +1098,39 @@ impl Clipboard {
         }
     }
 
-    #[allow(unused)]
-    pub(crate) fn set_image(
+    pub(crate) fn set_item(
         &self,
-        image: Image,
+        item: &ClipboardItem,
         selection: ClipboardKind,
         wait: WaitConfig,
     ) -> Result<()> {
-        let format = self.image_format_atom(image.format);
-        let data = vec![ClipboardData {
-            bytes: image.bytes,
-            format: self.inner.atoms.PNG__MIME,
-        }];
+        let mut data = Vec::new();
+        if let Some(text) = item.text() {
+            data.push(ClipboardData {
+                bytes: text.into_bytes(),
+                format: self.inner.atoms.UTF8_STRING,
+            });
+        }
+        for entry in item.entries() {
+            if let ClipboardEntry::Image(image) = entry {
+                let native = self.image_format_atom(image.format);
+                if !data.iter().any(|d| d.format == native) {
+                    data.push(ClipboardData {
+                        bytes: image.bytes.clone(),
+                        format: native,
+                    });
+                }
+                if image.format != ImageFormat::Png
+                    && !data.iter().any(|d| d.format == self.inner.atoms.PNG__MIME)
+                    && let Some(png) = image.to_png_bytes()
+                {
+                    data.push(ClipboardData {
+                        bytes: png,
+                        format: self.inner.atoms.PNG__MIME,
+                    });
+                }
+            }
+        }
         self.inner.write(data, selection, wait)
     }
 
@@ -1284,5 +1395,127 @@ impl Error {
         Error::Unknown {
             description: message.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn x11_clipboard_serves_png_converted_raster_and_large_incr_images() {
+        let Some(display_num) = (90..140).find(|n| {
+            !std::path::Path::new(&format!("/tmp/.X{n}-lock")).exists()
+                && !std::path::Path::new(&format!("/tmp/.X11-unix/X{n}")).exists()
+        }) else {
+            return;
+        };
+        let display = format!(":{display_num}");
+        let Ok(mut xvfb) = Command::new("Xvfb")
+            .args([display.as_str(), "-screen", "0", "64x64x24", "-nolisten", "tcp"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return;
+        };
+        let _cleanup = gpui_util::defer(|| {
+            let _ = xvfb.kill();
+            let _ = xvfb.wait();
+        });
+
+        let mut clipboard = None;
+        for _ in 0..40 {
+            if let Ok(cb) = Clipboard::new(&display) {
+                clipboard = Some(cb);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let Some(clipboard) = clipboard else {
+            return;
+        };
+
+        let xclip_out = |target: &str| -> Option<Vec<u8>> {
+            let output = Command::new("xclip")
+                .env("DISPLAY", &display)
+                .args(["-selection", "clipboard", "-o", "-t", target])
+                .output()
+                .ok()?;
+            output.status.success().then_some(output.stdout)
+        };
+        if Command::new("xclip")
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+
+        // 1. Small PNG image round-trips verbatim.
+        let small_png = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x62, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0xE5, 0x27, 0xDE, 0xFC, 0x00, 0x00,
+            0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        clipboard
+            .set_item(
+                &ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, small_png.clone())),
+                ClipboardKind::Clipboard,
+                WaitConfig::None,
+            )
+            .unwrap();
+        assert_eq!(xclip_out("image/png").as_deref(), Some(small_png.as_slice()));
+
+        // 2. BMP image offers both native image/bmp and converted image/png.
+        let bmp_bytes = vec![
+            0x42, 0x4D, 0x3A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x36, 0x00, 0x00, 0x00,
+            0x28, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00,
+            0x18, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x20,
+            0x30, 0x00,
+        ];
+        clipboard
+            .set_item(
+                &ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Bmp, bmp_bytes.clone())),
+                ClipboardKind::Clipboard,
+                WaitConfig::None,
+            )
+            .unwrap();
+        assert_eq!(xclip_out("image/bmp").as_deref(), Some(bmp_bytes.as_slice()));
+        let converted = xclip_out("image/png").expect("BMP should also serve image/png");
+        assert!(converted.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // 3. Large (>256 KiB) payload exercises ICCCM INCR chunking.
+        let mut large_png = small_png;
+        large_png.resize(320 * 1024, 0xAB);
+        clipboard
+            .set_item(
+                &ClipboardItem::new_image(&Image::from_bytes(ImageFormat::Png, large_png.clone())),
+                ClipboardKind::Clipboard,
+                WaitConfig::None,
+            )
+            .unwrap();
+        assert_eq!(xclip_out("image/png").as_deref(), Some(large_png.as_slice()));
+
+        // 4. Text target aliases (text/plain;charset=utf-8 and text/plain) are served cleanly.
+        clipboard
+            .set_item(
+                &ClipboardItem::new_string("hello x11".into()),
+                ClipboardKind::Clipboard,
+                WaitConfig::None,
+            )
+            .unwrap();
+        assert_eq!(
+            xclip_out("text/plain;charset=utf-8").as_deref(),
+            Some(&b"hello x11"[..])
+        );
+        assert_eq!(xclip_out("text/plain").as_deref(), Some(&b"hello x11"[..]));
     }
 }

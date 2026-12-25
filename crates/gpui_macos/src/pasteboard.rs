@@ -224,12 +224,34 @@ impl Pasteboard {
     }
 
     fn write_image(&self, image: &Image) {
-        self.inner.clearContents();
+        let native_type = UTType::from(image.format);
+        let png_fallback = (image.format != ImageFormat::Png)
+            .then(|| image.to_png_bytes())
+            .flatten();
 
-        let bytes = NSData::with_bytes(&image.bytes);
+        if let Some(png_bytes) = png_fallback {
+            let png_type = UTType::png();
+            let types = NSArray::from_slice(&[native_type.inner(), png_type.inner()]);
+            // Safety: passing `None` as owner requires no owner object invariant.
+            unsafe {
+                self.inner.declareTypes_owner(&types, None);
+            }
 
-        self.inner
-            .setData_forType(Some(&bytes), UTType::from(image.format).inner());
+            let native_data = NSData::with_bytes(&image.bytes);
+            self.inner
+                .setData_forType(Some(&native_data), native_type.inner());
+
+            let png_data = NSData::with_bytes(&png_bytes);
+            self.inner
+                .setData_forType(Some(&png_data), png_type.inner());
+        } else {
+            self.inner.clearContents();
+
+            let bytes = NSData::with_bytes(&image.bytes);
+
+            self.inner
+                .setData_forType(Some(&bytes), native_type.inner());
+        }
     }
 }
 
@@ -477,6 +499,28 @@ mod tests {
             }
             other => panic!("expected Image, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_write_image_provides_png_fallback_for_raster_formats() {
+        let pasteboard = Pasteboard::unique();
+
+        let mut jpeg_bytes = Vec::new();
+        image::RgbImage::from_pixel(2, 2, image::Rgb([10, 20, 30]))
+            .write_to(&mut std::io::Cursor::new(&mut jpeg_bytes), image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg = Image::from_bytes(ImageFormat::Jpeg, jpeg_bytes.clone());
+        pasteboard.write(ClipboardItem::new_image(&jpeg));
+
+        // Native JPEG representation is preserved, and a PNG fallback is also provided.
+        assert_eq!(
+            pasteboard.data_for_type(UTType::jpeg().inner()),
+            Some(jpeg_bytes)
+        );
+        let png = pasteboard
+            .data_for_type(UTType::png().inner())
+            .expect("should provide PNG fallback alongside JPEG");
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 
     unsafe fn simulate_external_file_copy(pasteboard: &Pasteboard, paths: &[&str]) {
